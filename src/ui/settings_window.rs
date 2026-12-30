@@ -24,10 +24,10 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL,
     ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GetClientRect, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDC_HAND, IsWindow,
-    LoadCursorW, MoveWindow, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
-    SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDC_HAND, IsIconic,
+    IsWindow, LoadCursorW, MoveWindow, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WM_SIZE, WNDCLASSW,
     WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
     WS_THICKFRAME, WS_VSCROLL,
@@ -208,7 +208,11 @@ impl SettingsWindow {
             if unsafe { IsWindow(existing.hwnd).as_bool() } {
                 existing.refresh(settings, history, stats, status, update_status, update_url);
                 unsafe {
-                    let _ = ShowWindow(existing.hwnd, SW_SHOW);
+                    if IsIconic(existing.hwnd).as_bool() {
+                        let _ = ShowWindow(existing.hwnd, SW_RESTORE);
+                    } else {
+                        let _ = ShowWindow(existing.hwnd, SW_SHOW);
+                    }
                     let _ = SetForegroundWindow(existing.hwnd);
                 }
                 return;
@@ -278,6 +282,7 @@ impl SettingsWindow {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(main_wnd_proc),
                 hInstance: hinst,
+                hIcon: crate::ui::tray::load_app_icon(),
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: pcwstr(&class_name),
                 ..Default::default()
@@ -2272,6 +2277,9 @@ fn draw_round_card(
     fill: (u8, u8, u8),
     border: (u8, u8, u8),
 ) {
+    if rw <= 0 || rh <= 0 {
+        return;
+    }
     let r = radius.min(rw as f32 * 0.5).min(rh as f32 * 0.5);
     let cx = rx as f32 + rw as f32 * 0.5;
     let cy = ry as f32 + rh as f32 * 0.5;
@@ -2311,6 +2319,9 @@ fn draw_gradient_round_rect(
     top_col: (u8, u8, u8),
     bot_col: (u8, u8, u8),
 ) {
+    if rw <= 0 || rh <= 0 {
+        return;
+    }
     let r = radius.min(rw as f32 * 0.5).min(rh as f32 * 0.5);
     let cx = rx as f32 + rw as f32 * 0.5;
     let cy = ry as f32 + rh as f32 * 0.5;
@@ -2381,14 +2392,12 @@ unsafe extern "system" fn main_wnd_proc(
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_COMMAND => {
-                if !ptr.is_null() {
+                let id = (wparam.0 & 0xFFFF) as i32;
+                let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                if id == ID_EDIT_SEARCH && code == EN_CHANGE && !ptr.is_null() {
                     let st = &mut *ptr;
-                    let id = (wparam.0 & 0xFFFF) as i32;
-                    let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-                    if id == ID_EDIT_SEARCH && code == EN_CHANGE {
-                        st.rebuild_history_filter();
-                        let _ = InvalidateRect(hwnd, None, false);
-                    }
+                    st.rebuild_history_filter();
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
                 LRESULT(0)
             }

@@ -1,5 +1,5 @@
 #ifndef AppVersion
-#define AppVersion "2.0.0"
+#define AppVersion "2.2.0"
 #endif
 #define AppName "FlowLocal"
 #define AppPublisher "FlowLocal"
@@ -33,7 +33,7 @@ WizardStyle=modern
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
-WelcomeLabel2=This will install [name/ver], a fast, private, local push-to-talk dictation app.%n%nSpeech recognition runs locally on CPU with Peel Listen 1. The model (~71 MB) downloads once on first launch.
+WelcomeLabel2=This will install [name/ver], a fast, private, local push-to-talk dictation app.%n%nSpeech recognition and neural speech cleanup run 100% locally on CPU with Peel Listen 1 and "S1-mini" by Superwhisper. Models download once on first launch.
 SelectDirDesc=Where should FlowLocal be installed?
 FinishedLabelNoIcons=[name] has been installed. Hold Ctrl+Win to dictate into any window.
 FinishedLabel=[name] has been installed. Hold Ctrl+Win to dictate into any window.

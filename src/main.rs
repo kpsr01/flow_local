@@ -56,6 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_WAKE: u32 = WM_APP + 10;
 const WM_SHOW_MAIN: u32 = WM_APP + 11;
+const WM_SHOW_MENU: u32 = WM_APP + 12;
 const TIMER_UI_TICK: usize = 1;
 const HOST_CLASS: &str = "FlowLocalMessageHost";
 
@@ -333,6 +334,7 @@ fn run_bench(
 }
 
 fn run_app(show_main_on_start: bool) {
+    install_crash_logger();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let mutex_name = to_wide("Local\\FlowLocalSingleInstance");
@@ -796,15 +798,15 @@ impl AppController {
                     self.cancel_recording();
                 }
             }
-            OverlayAction::OpenApp => self.open_settings_window(),
+            OverlayAction::OpenApp => unsafe {
+                let _ = PostMessageW(self.host_hwnd, WM_SHOW_MAIN, WPARAM(0), LPARAM(0));
+            },
             OverlayAction::ExitApp => unsafe {
                 PostQuitMessage(0);
             },
-            OverlayAction::ShowMenu => {
-                if let Some(cmd) = self.tray.show_menu(&self.settings, &self.status_line) {
-                    self.handle_menu_command(cmd);
-                }
-            }
+            OverlayAction::ShowMenu => unsafe {
+                let _ = PostMessageW(self.host_hwnd, WM_SHOW_MENU, WPARAM(0), LPARAM(0));
+            },
         }
     }
 
@@ -1058,6 +1060,16 @@ impl AppController {
     }
 }
 
+fn install_crash_logger() {
+    std::panic::set_hook(Box::new(|info| {
+        let dir = app_data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("crash.log");
+        let msg = format!("FlowLocal v{CURRENT_VERSION} panic: {info}\n");
+        let _ = std::fs::write(path, msg);
+    }));
+}
+
 fn wake_ui(hwnd_raw: isize) {
     unsafe {
         let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_WAKE, WPARAM(0), LPARAM(0));
@@ -1103,26 +1115,70 @@ unsafe extern "system" fn host_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_WAKE => {
+            let mut busy = false;
             APP.with(|cell| {
                 if let Some(ctrl) = cell.borrow().as_ref() {
-                    ctrl.borrow_mut().drain_events();
+                    if let Ok(mut c) = ctrl.try_borrow_mut() {
+                        c.drain_events();
+                    } else {
+                        busy = true;
+                    }
                 }
             });
+            if busy {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_WAKE, WPARAM(0), LPARAM(0));
+                }
+            }
             LRESULT(0)
         }
         WM_SHOW_MAIN => {
+            let mut busy = false;
             APP.with(|cell| {
                 if let Some(ctrl) = cell.borrow().as_ref() {
-                    ctrl.borrow_mut().open_settings_window();
+                    if let Ok(mut c) = ctrl.try_borrow_mut() {
+                        c.open_settings_window();
+                    } else {
+                        busy = true;
+                    }
                 }
             });
+            if busy {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_SHOW_MAIN, WPARAM(0), LPARAM(0));
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SHOW_MENU => {
+            // Snapshot immutable state, drop borrow BEFORE running TrackPopupMenu's modal loop!
+            let snapshot = APP.with(|cell| {
+                cell.borrow().as_ref().and_then(|ctrl| {
+                    ctrl.try_borrow()
+                        .ok()
+                        .map(|c| (c.host_hwnd, c.settings.clone(), c.status_line.clone()))
+                })
+            });
+            if let Some((host, settings, status_line)) = snapshot
+                && let Some(cmd) = TrayIcon::show_menu_for(host, &settings, &status_line)
+            {
+                APP.with(|cell| {
+                    if let Some(ctrl) = cell.borrow().as_ref()
+                        && let Ok(mut c) = ctrl.try_borrow_mut()
+                    {
+                        c.handle_menu_command(cmd);
+                    }
+                });
+            }
             LRESULT(0)
         }
         WM_TIMER => {
             if wparam.0 == TIMER_UI_TICK {
                 APP.with(|cell| {
-                    if let Some(ctrl) = cell.borrow().as_ref() {
-                        ctrl.borrow_mut().on_timer_tick();
+                    if let Some(ctrl) = cell.borrow().as_ref()
+                        && let Ok(mut c) = ctrl.try_borrow_mut()
+                    {
+                        c.on_timer_tick();
                     }
                 });
             }
@@ -1130,18 +1186,13 @@ unsafe extern "system" fn host_wnd_proc(
         }
         WM_TRAY_ICON => {
             let mouse_msg = (lparam.0 & 0xFFFF) as u32;
-            APP.with(|cell| {
-                if let Some(ctrl) = cell.borrow().as_ref() {
-                    let mut c = ctrl.borrow_mut();
-                    if mouse_msg == WM_RBUTTONUP {
-                        if let Some(cmd) = c.tray.show_menu(&c.settings, &c.status_line) {
-                            c.handle_menu_command(cmd);
-                        }
-                    } else if mouse_msg == WM_LBUTTONDBLCLK {
-                        c.open_settings_window();
-                    }
+            unsafe {
+                if mouse_msg == WM_RBUTTONUP {
+                    let _ = PostMessageW(hwnd, WM_SHOW_MENU, WPARAM(0), LPARAM(0));
+                } else if mouse_msg == WM_LBUTTONDBLCLK {
+                    let _ = PostMessageW(hwnd, WM_SHOW_MAIN, WPARAM(0), LPARAM(0));
                 }
-            });
+            }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

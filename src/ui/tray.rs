@@ -69,7 +69,7 @@ impl TrayIcon {
         }
     }
 
-    pub fn show_menu(&self, settings: &AppSettings, status_line: &str) -> Option<u32> {
+    pub fn show_menu_for(hwnd: HWND, settings: &AppSettings, status_line: &str) -> Option<u32> {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return None;
@@ -144,17 +144,17 @@ impl TrayIcon {
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetForegroundWindow(hwnd);
             let selected = TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
                 pt.x,
                 pt.y,
                 0,
-                self.hwnd,
+                hwnd,
                 None,
             );
-            let _ = PostMessageW(self.hwnd, WM_NULL, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+            let _ = PostMessageW(hwnd, WM_NULL, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
             let _ = DestroyMenu(menu);
 
             let cmd = selected.0 as u32;
@@ -180,7 +180,7 @@ impl Drop for TrayIcon {
     }
 }
 
-unsafe fn load_app_icon() -> HICON {
+pub(crate) unsafe fn load_app_icon() -> HICON {
     unsafe {
         if let Ok(hmod) = GetModuleHandleW(None)
             && let Ok(icon) = LoadIconW(hmod, windows::core::PCWSTR(1 as *const u16))

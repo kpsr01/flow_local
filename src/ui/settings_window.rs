@@ -152,6 +152,7 @@ enum ClickTarget {
     SelectStyling(CleanupStyling),
     SelectStructure(CleanupStructure),
     SelectContext(CleanupContext),
+    SelectCleanupIdle(u64),
     SaveModel,
     SelectRetention(u32),
     SavePrivacy,
@@ -195,6 +196,7 @@ struct WindowState {
     draft_styling: CleanupStyling,
     draft_structure: CleanupStructure,
     draft_context: CleanupContext,
+    draft_cleanup_idle_secs: u64,
     draft_retention_days: u32,
     // v3.0 Smart drafts
     draft_auto_context: bool,
@@ -220,6 +222,7 @@ struct WindowState {
     selected_note: Option<usize>,
     notes_scroll: i32,
     status_line: String,
+    cleanup_warm: bool,
     update_status: String,
     update_url: String,
     feedback_msg: String,
@@ -252,6 +255,7 @@ impl SettingsWindow {
         notes: &[ScratchpadNote],
         learned_words: &[LearnedWord],
         status: &str,
+        cleanup_warm: bool,
         update_status: &str,
         update_url: &str,
         on_event: Box<dyn Fn(SettingsUiEvent)>,
@@ -265,6 +269,7 @@ impl SettingsWindow {
                     notes,
                     learned_words,
                     status,
+                    cleanup_warm,
                     update_status,
                     update_url,
                 );
@@ -287,6 +292,7 @@ impl SettingsWindow {
             notes,
             learned_words,
             status,
+            cleanup_warm,
             update_status,
             update_url,
             on_event,
@@ -328,6 +334,7 @@ impl SettingsWindow {
         notes: &[ScratchpadNote],
         learned_words: &[LearnedWord],
         status: &str,
+        cleanup_warm: bool,
         update_status: &str,
         update_url: &str,
     ) {
@@ -343,6 +350,7 @@ impl SettingsWindow {
                 notes,
                 learned_words,
                 status,
+                cleanup_warm,
                 update_status,
                 update_url,
             );
@@ -359,6 +367,7 @@ impl SettingsWindow {
         notes: &[ScratchpadNote],
         learned_words: &[LearnedWord],
         status: &str,
+        cleanup_warm: bool,
         update_status: &str,
         update_url: &str,
         on_event: Box<dyn Fn(SettingsUiEvent)>,
@@ -468,6 +477,7 @@ impl SettingsWindow {
                 draft_styling: settings.cleanup_styling,
                 draft_structure: settings.cleanup_structure,
                 draft_context: settings.cleanup_context,
+                draft_cleanup_idle_secs: settings.cleanup_idle_unload_secs,
                 draft_retention_days: settings.retention_days,
                 draft_auto_context: settings.auto_context_enabled,
                 draft_workspace_hotwords: settings.workspace_hotwords_enabled,
@@ -492,6 +502,7 @@ impl SettingsWindow {
                 selected_note: if notes.is_empty() { None } else { Some(0) },
                 notes_scroll: 0,
                 status_line: status.to_string(),
+                cleanup_warm,
                 update_status: update_status.to_string(),
                 update_url: update_url.to_string(),
                 feedback_msg: "Ready to dictate.".into(),
@@ -548,6 +559,7 @@ impl WindowState {
         notes: &[ScratchpadNote],
         learned_words: &[LearnedWord],
         status: &str,
+        cleanup_warm: bool,
         update_status: &str,
         update_url: &str,
     ) {
@@ -561,6 +573,7 @@ impl WindowState {
         self.draft_styling = settings.cleanup_styling;
         self.draft_structure = settings.cleanup_structure;
         self.draft_context = settings.cleanup_context;
+        self.draft_cleanup_idle_secs = settings.cleanup_idle_unload_secs;
         self.draft_retention_days = settings.retention_days;
         self.draft_auto_context = settings.auto_context_enabled;
         self.draft_workspace_hotwords = settings.workspace_hotwords_enabled;
@@ -586,6 +599,7 @@ impl WindowState {
         }
         self.notes_scroll = self.notes_scroll.clamp(0, self.notes.len().saturating_sub(1) as i32);
         self.status_line = status.to_string();
+        self.cleanup_warm = cleanup_warm;
         self.update_status = update_status.to_string();
         self.update_url = update_url.to_string();
         self.rebuild_history_filter();
@@ -705,6 +719,7 @@ impl WindowState {
             cleanup_styling: self.draft_styling,
             cleanup_structure: self.draft_structure,
             cleanup_context: self.draft_context,
+            cleanup_idle_unload_secs: self.draft_cleanup_idle_secs,
             retention_days: self.draft_retention_days,
             threads: self.settings.threads,
             hotwords,
@@ -816,6 +831,9 @@ impl WindowState {
             }
             ClickTarget::SelectContext(context) => {
                 self.draft_context = context;
+            }
+            ClickTarget::SelectCleanupIdle(secs) => {
+                self.draft_cleanup_idle_secs = secs;
             }
             ClickTarget::SaveModel => {
                 let updated = self.build_updated_settings();
@@ -1105,10 +1123,10 @@ unsafe fn layout_native_edits(st: &mut WindowState) {
             }
             NavPage::Model => {
                 let x = content_x + px(24.0);
-                let hw_y = if st.draft_cleanup == CleanupModel::S1Mini {
-                    card_top + px(344.0)
-                } else {
-                    card_top + px(252.0)
+                let hw_y = match st.draft_cleanup {
+                    CleanupModel::S1Mini => card_top + px(374.0),
+                    CleanupModel::Sotto350m => card_top + px(286.0),
+                    CleanupModel::Off => card_top + px(252.0),
                 };
                 let y = hw_y + px(48.0);
                 let w = (content_w - px(48.0)).max(px(200.0));
@@ -1693,12 +1711,12 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
             }
             NavPage::Model => {
                 let show_s1_opts = st.draft_cleanup == CleanupModel::S1Mini;
-                let hw_y = if show_s1_opts {
-                    card_top + px(344.0)
-                } else {
-                    card_top + px(252.0)
+                let hw_y = match st.draft_cleanup {
+                    CleanupModel::S1Mini => card_top + px(374.0),
+                    CleanupModel::Sotto350m => card_top + px(286.0),
+                    CleanupModel::Off => card_top + px(252.0),
                 };
-                let card_h = (hw_y - card_top) + px(188.0);
+                let card_h = (hw_y - card_top) + px(182.0);
                 draw_round_card(
                     pixels, w, h, content_x, card_top, content_w, card_h, 10.0 * s,
                     (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
@@ -1892,9 +1910,45 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                     }
 
                     text_ops.push(TextOp::new(
-                        RECT { left: inner_x, top: card_top + px(312.0), right: inner_x + inner_w, bottom: card_top + px(332.0) },
+                        RECT { left: inner_x, top: card_top + px(346.0), right: inner_x + inner_w, bottom: card_top + px(366.0) },
                         "Model attribution: \"S1-mini\" by \"Superwhisper\" (Apache-2.0)",
                         "Segoe UI", px(11.0), FW_NORMAL.0 as i32, rgb(0x88, 0x84, 0x7D), DT_LEFT | DT_SINGLELINE,
+                    ));
+                }
+
+                // Auto-idle sleep row (shown whenever neural cleanup is enabled)
+                if st.draft_cleanup != CleanupModel::Off {
+                    let sleep_y = if show_s1_opts {
+                        card_top + px(312.0)
+                    } else {
+                        card_top + px(244.0)
+                    };
+                    text_ops.push(TextOp::new(
+                        RECT { left: inner_x, top: sleep_y, right: inner_x + px(72.0), bottom: sleep_y + px(26.0) },
+                        "Auto-sleep:",
+                        "Segoe UI", px(12.0), FW_MEDIUM.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    ));
+                    let mut ix = inner_x + px(74.0);
+                    for (secs, lbl, cw) in [
+                        (120u64, "2 min", 62.0),
+                        (300u64, "5 min", 62.0),
+                        (900u64, "15 min", 68.0),
+                        (0u64, "Never", 66.0),
+                    ] {
+                        let r = RECT { left: ix, top: sleep_y, right: ix + px(cw), bottom: sleep_y + px(26.0) };
+                        draw_chip(
+                            pixels, w, h, &mut text_ops, &mut st.hit_boxes, s, r,
+                            lbl,
+                            st.draft_cleanup_idle_secs == secs,
+                            st.hover == Some(ClickTarget::SelectCleanupIdle(secs)),
+                            ClickTarget::SelectCleanupIdle(secs),
+                        );
+                        ix = r.right + px(8.0);
+                    }
+                    text_ops.push(TextOp::new(
+                        RECT { left: ix + px(6.0), top: sleep_y, right: inner_x + inner_w, bottom: sleep_y + px(26.0) },
+                        "0 MB RAM while idle · wakes on hotkey",
+                        "Segoe UI", px(11.5), FW_NORMAL.0 as i32, rgb(0x8E, 0x8A, 0x82), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                     ));
                 }
 
@@ -2444,12 +2498,26 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                     let sum: i64 = st.history.iter().map(|e| e.infer_ms).sum();
                     format!("{} ms avg ({} recent)", sum / st.history.len() as i64, st.history.len())
                 };
+                let idle_state = if st.settings.cleanup_model == CleanupModel::Off {
+                    String::new()
+                } else if st.cleanup_warm {
+                    if st.settings.cleanup_idle_unload_secs == 0 {
+                        " · Warm (always loaded)".to_string()
+                    } else {
+                        format!(
+                            " · Warm (auto-sleeps after {}m)",
+                            st.settings.cleanup_idle_unload_secs / 60
+                        )
+                    }
+                } else {
+                    " · Sleeping (0 MB, wakes on hotkey)".to_string()
+                };
                 let cleanup_desc = match st.settings.cleanup_model {
                     CleanupModel::Sotto350m => format!(
-                        "Sotto LFM2.5-350M (Q4_K_M) · llama.cpp {LLAMA_CPP_RELEASE} CPU"
+                        "Sotto LFM2.5-350M (Q4_K_M) · llama.cpp {LLAMA_CPP_RELEASE}{idle_state}"
                     ),
                     CleanupModel::S1Mini => format!(
-                        "\"S1-mini\" by \"Superwhisper\" (Q4_K_M · {}, {}, {}) · llama.cpp {LLAMA_CPP_RELEASE} CPU",
+                        "\"S1-mini\" by \"Superwhisper\" ({}, {}, {}){idle_state}",
                         st.settings.cleanup_styling.as_control_value(),
                         st.settings.cleanup_structure.as_control_value(),
                         st.settings.cleanup_context.as_control_value(),

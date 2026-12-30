@@ -71,6 +71,23 @@ pub struct CleanupEngine {
 }
 
 impl CleanupEngine {
+    pub fn ensure_assets<F>(
+        runtime_root: &Path,
+        models_root: &Path,
+        model: CleanupModel,
+        mut on_status: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&str),
+    {
+        if model == CleanupModel::Off {
+            return Ok(());
+        }
+        let _ = ensure_llama_server(runtime_root, &mut on_status)?;
+        let _ = ensure_cleanup_model(models_root, model, &mut on_status)?;
+        Ok(())
+    }
+
     pub fn start_or_download<F>(
         runtime_root: &Path,
         models_root: &Path,
@@ -104,8 +121,19 @@ impl CleanupEngine {
             .arg(&threads_str)
             .arg("-tb")
             .arg(&threads_str)
+            .arg("--no-repack")
             .arg("-c")
-            .arg("2048")
+            .arg("1536")
+            .arg("-b")
+            .arg("512")
+            .arg("-ub")
+            .arg("256")
+            .arg("-fa")
+            .arg("on")
+            .arg("-ctk")
+            .arg("q8_0")
+            .arg("-ctv")
+            .arg("q8_0")
             .arg("-ngl")
             .arg("0")
             .arg("-np")
@@ -165,7 +193,7 @@ impl CleanupEngine {
         }
 
         let prompt = build_prompt(self.model, trimmed, opts);
-        let n_predict = ((trimmed.len() / 2) + 96).clamp(128, 1024);
+        let n_predict = ((trimmed.len() / 2) + 96).clamp(128, 768);
         let (repeat_penalty, stop) = match self.model {
             CleanupModel::Sotto350m => (1.05, vec!["###", "<|im_end|>"]),
             CleanupModel::S1Mini => (1.0, vec!["<|im_end|>"]),

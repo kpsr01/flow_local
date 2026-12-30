@@ -48,8 +48,8 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -95,7 +95,9 @@ enum WorkerCmd {
         variant: ModelVariant,
         cleanup_model: CleanupModel,
         threads: i32,
+        idle_unload_secs: u64,
     },
+    WarmupCleanup,
     PreviewTranscribe {
         seq: u64,
         samples: Vec<f32>,
@@ -129,7 +131,8 @@ enum AppEvent {
     Hotkey(HotkeyEvent),
     Overlay(OverlayAction),
     ModelStatus(String),
-    ModelReady(ModelVariant, CleanupModel),
+    ModelReady(ModelVariant, CleanupModel, bool),
+    CleanupWarmState(bool),
     ModelError(String),
     PreviewCaption {
         seq: u64,
@@ -181,6 +184,7 @@ struct AppController {
     active_hotwords: Vec<String>,
     recording_started_at: Option<Instant>,
     recording_seq: Arc<AtomicU64>,
+    is_recording: Arc<AtomicBool>,
     live_caption: String,
     preview_in_flight: bool,
     last_preview_at: Option<Instant>,
@@ -191,6 +195,7 @@ struct AppController {
     event_rx: Receiver<AppEvent>,
     event_tx: Sender<AppEvent>,
     model_ready: bool,
+    cleanup_warm: bool,
     status_line: String,
     update_status: String,
     update_url: String,
@@ -457,8 +462,15 @@ fn run_app(show_main_on_start: bool) {
     };
 
     let recording_seq = Arc::new(AtomicU64::new(0));
+    let is_recording = Arc::new(AtomicBool::new(false));
     let (worker_tx, worker_rx) = mpsc::channel::<WorkerCmd>();
-    spawn_asr_worker(worker_rx, event_tx.clone(), wake_hwnd, Arc::clone(&recording_seq));
+    spawn_asr_worker(
+        worker_rx,
+        event_tx.clone(),
+        wake_hwnd,
+        Arc::clone(&recording_seq),
+        Arc::clone(&is_recording),
+    );
 
     let initial_status = format!(
         "FlowLocal — Loading {} + {}…",
@@ -493,6 +505,7 @@ fn run_app(show_main_on_start: bool) {
         variant: settings.model_variant,
         cleanup_model: settings.cleanup_model,
         threads: settings.threads,
+        idle_unload_secs: settings.cleanup_idle_unload_secs,
     });
 
     let controller = Rc::new(RefCell::new(AppController {
@@ -511,6 +524,7 @@ fn run_app(show_main_on_start: bool) {
         active_hotwords: Vec::new(),
         recording_started_at: None,
         recording_seq,
+        is_recording,
         live_caption: String::new(),
         preview_in_flight: false,
         last_preview_at: None,
@@ -521,6 +535,7 @@ fn run_app(show_main_on_start: bool) {
         event_rx,
         event_tx,
         model_ready: false,
+        cleanup_warm: false,
         status_line: initial_status,
         update_status: format!("Installed version v{CURRENT_VERSION}. Ready to check for updates."),
         update_url: RELEASES_PAGE_URL.to_string(),
@@ -558,23 +573,90 @@ fn spawn_asr_worker(
     tx: Sender<AppEvent>,
     wake_hwnd: isize,
     recording_seq: Arc<AtomicU64>,
+    is_recording: Arc<AtomicBool>,
 ) {
     thread::Builder::new()
         .name("flowlocal-asr".into())
         .spawn(move || {
             let mut engine: Option<PeelEngine> = None;
             let mut cleanup: Option<CleanupEngine> = None;
+            let mut configured_cleanup = CleanupModel::Off;
+            let mut configured_threads: i32 = AppSettings::default().threads;
+            let mut idle_unload_secs: u64 = AppSettings::default().cleanup_idle_unload_secs;
+            let mut last_cleanup_use = Instant::now();
             let asr_root = models_dir();
             let cl_models_root = cleanup_models_dir();
             let cl_runtime_root = llama_runtime_dir();
 
-            while let Ok(cmd) = rx.recv() {
+            let ensure_cleanup_running = |cleanup: &mut Option<CleanupEngine>,
+                                          last_use: &mut Instant,
+                                          model: CleanupModel,
+                                          threads: i32|
+             -> Result<(), String> {
+                if model == CleanupModel::Off {
+                    if cleanup.take().is_some() {
+                        let _ = tx.send(AppEvent::CleanupWarmState(false));
+                        wake_ui(wake_hwnd);
+                    }
+                    return Ok(());
+                }
+                let ready = cleanup
+                    .as_ref()
+                    .is_some_and(|c| c.model() == model && c.threads() == threads);
+                if ready {
+                    *last_use = Instant::now();
+                    return Ok(());
+                }
+                *cleanup = None;
+                let loaded = CleanupEngine::start_or_download(
+                    &cl_runtime_root,
+                    &cl_models_root,
+                    model,
+                    threads,
+                    |_| {},
+                )?;
+                let warm = loaded.is_some();
+                *cleanup = loaded;
+                *last_use = Instant::now();
+                let _ = tx.send(AppEvent::CleanupWarmState(warm));
+                wake_ui(wake_hwnd);
+                Ok(())
+            };
+
+            loop {
+                let cmd = if cleanup.is_some() && idle_unload_secs > 0 {
+                    match rx.recv_timeout(Duration::from_secs(10)) {
+                        Ok(c) => c,
+                        Err(RecvTimeoutError::Timeout) => {
+                            if !is_recording.load(Ordering::Relaxed)
+                                && last_cleanup_use.elapsed() >= Duration::from_secs(idle_unload_secs)
+                            {
+                                cleanup = None;
+                                let _ = tx.send(AppEvent::CleanupWarmState(false));
+                                wake_ui(wake_hwnd);
+                            }
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    }
+                };
+
                 match cmd {
                     WorkerCmd::LoadEngines {
                         variant,
                         cleanup_model,
                         threads,
+                        idle_unload_secs: new_idle_secs,
                     } => {
+                        configured_cleanup = cleanup_model;
+                        configured_threads = threads;
+                        idle_unload_secs = new_idle_secs;
+
                         let asr_ready = engine
                             .as_ref()
                             .is_some_and(|e| e.variant() == variant && e.threads() == threads);
@@ -594,35 +676,76 @@ fn spawn_asr_worker(
                             }
                         }
 
-                        let cleanup_ready = match (cleanup.as_ref(), cleanup_model) {
-                            (None, CleanupModel::Off) => true,
-                            (Some(cl), m) => cl.model() == m && cl.threads() == threads,
-                            _ => false,
-                        };
-                        if !cleanup_ready {
+                        if cleanup_model == CleanupModel::Off {
                             cleanup = None;
+                        } else {
                             let tx_status = tx.clone();
-                            match CleanupEngine::start_or_download(
+                            if let Err(err) = CleanupEngine::ensure_assets(
                                 &cl_runtime_root,
                                 &cl_models_root,
                                 cleanup_model,
-                                threads,
                                 |msg| {
                                     let _ = tx_status.send(AppEvent::ModelStatus(msg.to_string()));
                                     wake_ui(wake_hwnd);
                                 },
                             ) {
-                                Ok(loaded) => cleanup = loaded,
-                                Err(err) => {
-                                    let _ = tx.send(AppEvent::ModelError(err));
-                                    wake_ui(wake_hwnd);
-                                    continue;
+                                cleanup = None;
+                                let _ = tx.send(AppEvent::ModelError(err));
+                                wake_ui(wake_hwnd);
+                                continue;
+                            }
+
+                            let matches_running = cleanup
+                                .as_ref()
+                                .is_some_and(|cl| cl.model() == cleanup_model && cl.threads() == threads);
+
+                            if !matches_running {
+                                cleanup = None;
+                            }
+
+                            // When idle auto-sleep is disabled (0), start immediately.
+                            // When idle auto-sleep is enabled (>0), stay at 0 MB until dictation wakes it.
+                            if idle_unload_secs == 0 && cleanup.is_none() {
+                                let tx_status = tx.clone();
+                                match CleanupEngine::start_or_download(
+                                    &cl_runtime_root,
+                                    &cl_models_root,
+                                    cleanup_model,
+                                    threads,
+                                    |msg| {
+                                        let _ = tx_status.send(AppEvent::ModelStatus(msg.to_string()));
+                                        wake_ui(wake_hwnd);
+                                    },
+                                ) {
+                                    Ok(loaded) => {
+                                        cleanup = loaded;
+                                        last_cleanup_use = Instant::now();
+                                    }
+                                    Err(err) => {
+                                        let _ = tx.send(AppEvent::ModelError(err));
+                                        wake_ui(wake_hwnd);
+                                        continue;
+                                    }
                                 }
                             }
                         }
 
-                        let _ = tx.send(AppEvent::ModelReady(variant, cleanup_model));
+                        let _ = tx.send(AppEvent::ModelReady(
+                            variant,
+                            cleanup_model,
+                            cleanup.is_some(),
+                        ));
                         wake_ui(wake_hwnd);
+                    }
+                    WorkerCmd::WarmupCleanup => {
+                        if configured_cleanup != CleanupModel::Off {
+                            let _ = ensure_cleanup_running(
+                                &mut cleanup,
+                                &mut last_cleanup_use,
+                                configured_cleanup,
+                                configured_threads,
+                            );
+                        }
                     }
                     WorkerCmd::PreviewTranscribe {
                         seq,
@@ -699,7 +822,18 @@ fn spawn_asr_worker(
                                 MacroMatch::StaticExpanded(expanded) => expanded,
                                 MacroMatch::ClipboardAsList(clip_text) => {
                                     used_opts.structure = CleanupStructure::Lists;
+                                    if configured_cleanup != CleanupModel::Off {
+                                        if let Err(err) = ensure_cleanup_running(
+                                            &mut cleanup,
+                                            &mut last_cleanup_use,
+                                            configured_cleanup,
+                                            configured_threads,
+                                        ) {
+                                            cleanup_error = Some(err);
+                                        }
+                                    }
                                     if let Some(cl) = cleanup.as_ref() {
+                                        last_cleanup_use = Instant::now();
                                         match cl.clean(&clip_text, used_opts) {
                                             Ok(cleaned) => cleaned,
                                             Err(err) => {
@@ -712,7 +846,18 @@ fn spawn_asr_worker(
                                     }
                                 }
                                 MacroMatch::None => {
+                                    if configured_cleanup != CleanupModel::Off {
+                                        if let Err(err) = ensure_cleanup_running(
+                                            &mut cleanup,
+                                            &mut last_cleanup_use,
+                                            configured_cleanup,
+                                            configured_threads,
+                                        ) {
+                                            cleanup_error = Some(err);
+                                        }
+                                    }
                                     if let Some(cl) = cleanup.as_ref() {
+                                        last_cleanup_use = Instant::now();
                                         match cl.clean(&raw_transcript, used_opts) {
                                             Ok(cleaned) => cleaned,
                                             Err(err) => {
@@ -824,8 +969,22 @@ fn spawn_asr_worker(
                                     CleanupStyling::Formal => "Formal",
                                     _ => "Styled",
                                 };
-                                let r = if let Some(cl) = cleanup.as_ref() {
-                                    cl.clean(&last.raw_transcript, new_opts)
+                                let r = if configured_cleanup != CleanupModel::Off {
+                                    match ensure_cleanup_running(
+                                        &mut cleanup,
+                                        &mut last_cleanup_use,
+                                        configured_cleanup,
+                                        configured_threads,
+                                    ) {
+                                        Ok(()) => {
+                                            last_cleanup_use = Instant::now();
+                                            cleanup
+                                                .as_ref()
+                                                .map(|cl| cl.clean(&last.raw_transcript, new_opts))
+                                                .unwrap_or_else(|| Ok(last.raw_transcript.clone()))
+                                        }
+                                        Err(err) => Err(err),
+                                    }
                                 } else {
                                     Ok(last.raw_transcript.clone())
                                 };
@@ -833,8 +992,22 @@ fn spawn_asr_worker(
                             }
                             RerollKind::List => {
                                 new_opts.structure = CleanupStructure::Lists;
-                                let r = if let Some(cl) = cleanup.as_ref() {
-                                    cl.clean(&last.raw_transcript, new_opts)
+                                let r = if configured_cleanup != CleanupModel::Off {
+                                    match ensure_cleanup_running(
+                                        &mut cleanup,
+                                        &mut last_cleanup_use,
+                                        configured_cleanup,
+                                        configured_threads,
+                                    ) {
+                                        Ok(()) => {
+                                            last_cleanup_use = Instant::now();
+                                            cleanup
+                                                .as_ref()
+                                                .map(|cl| cl.clean(&last.raw_transcript, new_opts))
+                                                .unwrap_or_else(|| Ok(last.raw_transcript.clone()))
+                                        }
+                                        Err(err) => Err(err),
+                                    }
                                 } else {
                                     Ok(last.raw_transcript.clone())
                                 };
@@ -915,6 +1088,13 @@ impl AppController {
                 variant.label(),
                 self.settings.shortcut_label()
             )
+        } else if !self.cleanup_warm && self.settings.cleanup_idle_unload_secs > 0 {
+            format!(
+                "FlowLocal — {} + {} (sleeping · 0 MB) ({})",
+                variant.label(),
+                cleanup_model.short_label(),
+                self.settings.shortcut_label()
+            )
         } else {
             format!(
                 "FlowLocal — {} + {} ({})",
@@ -948,12 +1128,24 @@ impl AppController {
                 self.render_overlay();
                 self.refresh_settings_window();
             }
-            AppEvent::ModelReady(variant, cleanup_model) => {
+            AppEvent::ModelReady(variant, cleanup_model, warm) => {
                 self.model_ready = true;
+                self.cleanup_warm = warm;
                 self.status_line = self.format_ready_status(variant, cleanup_model);
                 self.tray.set_tooltip(&self.status_line);
                 self.state_machine.set_state(DictationState::Idle);
                 self.render_overlay();
+                self.refresh_settings_window();
+            }
+            AppEvent::CleanupWarmState(warm) => {
+                self.cleanup_warm = warm;
+                if self.model_ready {
+                    self.status_line = self.format_ready_status(
+                        self.settings.model_variant,
+                        self.settings.cleanup_model,
+                    );
+                    self.tray.set_tooltip(&self.status_line);
+                }
                 self.refresh_settings_window();
             }
             AppEvent::ModelError(err) => {
@@ -1331,6 +1523,12 @@ impl AppController {
         self.preview_in_flight = false;
         self.last_preview_at = Some(now);
         self.recording_seq.fetch_add(1, Ordering::Relaxed);
+        self.is_recording.store(true, Ordering::Relaxed);
+
+        // Pre-warm sleeping cleanup engine in background while the user speaks (~0.6s)
+        if self.settings.cleanup_model != CleanupModel::Off && !self.cleanup_warm {
+            let _ = self.worker_tx.send(WorkerCmd::WarmupCleanup);
+        }
 
         let target = ActiveTarget::capture();
         let ctx = ContextSnapshot::capture(target.as_ref(), &self.settings);
@@ -1349,6 +1547,7 @@ impl AppController {
                 self.recording_started_at = Some(now);
             }
             Err(err) => {
+                self.is_recording.store(false, Ordering::Relaxed);
                 self.ducker.restore();
                 self.state_machine.set_state(DictationState::Error(err));
                 self.reset_to_idle_at = Some(now + Duration::from_millis(2500));
@@ -1358,9 +1557,16 @@ impl AppController {
     }
 
     fn stop_and_transcribe(&mut self) {
+        self.is_recording.store(false, Ordering::Relaxed);
         self.ducker.restore();
         self.recording_started_at = None;
         self.recording_seq.fetch_add(1, Ordering::Relaxed);
+        self.is_recording.store(true, Ordering::Relaxed);
+
+        // Pre-warm sleeping cleanup engine in background while the user speaks (~0.6s)
+        if self.settings.cleanup_model != CleanupModel::Off && !self.cleanup_warm {
+            let _ = self.worker_tx.send(WorkerCmd::WarmupCleanup);
+        }
         self.live_caption.clear();
         self.preview_in_flight = false;
 
@@ -1393,9 +1599,16 @@ impl AppController {
     }
 
     fn cancel_recording(&mut self) {
+        self.is_recording.store(false, Ordering::Relaxed);
         self.ducker.restore();
         self.recording_started_at = None;
         self.recording_seq.fetch_add(1, Ordering::Relaxed);
+        self.is_recording.store(true, Ordering::Relaxed);
+
+        // Pre-warm sleeping cleanup engine in background while the user speaks (~0.6s)
+        if self.settings.cleanup_model != CleanupModel::Off && !self.cleanup_warm {
+            let _ = self.worker_tx.send(WorkerCmd::WarmupCleanup);
+        }
         self.live_caption.clear();
         self.preview_in_flight = false;
         self.active_target = None;
@@ -1491,7 +1704,8 @@ impl AppController {
     fn apply_settings(&mut self, updated: AppSettings) {
         let engines_changed = updated.model_variant != self.settings.model_variant
             || updated.cleanup_model != self.settings.cleanup_model
-            || updated.threads != self.settings.threads;
+            || updated.threads != self.settings.threads
+            || updated.cleanup_idle_unload_secs != self.settings.cleanup_idle_unload_secs;
         let retention_changed = updated.retention_days != self.settings.retention_days;
         self.settings = updated.normalized();
         let _ = save_settings(&settings_path(), &self.settings);
@@ -1510,6 +1724,7 @@ impl AppController {
                 variant: self.settings.model_variant,
                 cleanup_model: self.settings.cleanup_model,
                 threads: self.settings.threads,
+                idle_unload_secs: self.settings.cleanup_idle_unload_secs,
             });
         } else if self.model_ready {
             self.status_line =
@@ -1563,6 +1778,7 @@ impl AppController {
             &notes,
             &learned,
             &self.status_line,
+            self.cleanup_warm,
             &self.update_status,
             &self.update_url,
             Box::new(move |ev| {
@@ -1585,6 +1801,7 @@ impl AppController {
                 &notes,
                 &learned,
                 &self.status_line,
+                self.cleanup_warm,
                 &self.update_status,
                 &self.update_url,
             );

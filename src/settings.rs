@@ -167,6 +167,7 @@ pub struct AppSettings {
     pub cleanup_styling: CleanupStyling,
     pub cleanup_structure: CleanupStructure,
     pub cleanup_context: CleanupContext,
+    pub cleanup_idle_unload_secs: u64,
     pub retention_days: u32,
     pub threads: i32,
     pub hotwords: Vec<String>,
@@ -202,6 +203,7 @@ impl Default for AppSettings {
             cleanup_styling: CleanupStyling::SemiFormal,
             cleanup_structure: CleanupStructure::Prose,
             cleanup_context: CleanupContext::General,
+            cleanup_idle_unload_secs: 300,
             retention_days: 30,
             threads: default_threads(),
             hotwords: Vec::new(),
@@ -275,6 +277,9 @@ impl AppSettings {
         }
         self.shortcut_modifiers = mods;
         self.double_tap_interval_ms = self.double_tap_interval_ms.clamp(150, 2000);
+        if !matches!(self.cleanup_idle_unload_secs, 0 | 120 | 300 | 900) {
+            self.cleanup_idle_unload_secs = 300;
+        }
         if !matches!(self.retention_days, 0 | 7 | 30 | 90) {
             self.retention_days = 30;
         }

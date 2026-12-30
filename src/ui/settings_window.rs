@@ -25,15 +25,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL,
     ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GetClientRect, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDC_HAND, IsIconic,
-    IsWindow, LoadCursorW, MoveWindow, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WM_SIZE, WNDCLASSW,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_THICKFRAME, WS_VSCROLL,
+    IsWindow, LoadCursorW, MINMAXINFO, MoveWindow, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_SETFONT, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VSCROLL,
 };
 
 const WINDOW_CLASS: &str = "FlowLocalMainWindow";
+const EM_SETCUEBANNER: u32 = 0x1501;
 
 const ID_EDIT_DOUBLETAP: i32 = 301;
 const ID_EDIT_HOTWORDS: i32 = 302;
@@ -291,21 +293,23 @@ impl SettingsWindow {
 
             let sw = GetSystemMetrics(SM_CXSCREEN).max(1280);
             let sh = GetSystemMetrics(SM_CYSCREEN).max(800);
-            let w = (1140).min(sw - 60);
-            let h = (760).min(sh - 70);
-            let x = (sw - w) / 2;
-            let y = (sh - h) / 2;
 
             let title = to_wide("FlowLocal");
             let hwnd = CreateWindowExW(
                 Default::default(),
                 pcwstr(&class_name),
                 pcwstr(&title),
-                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME | WS_CLIPCHILDREN,
-                x,
-                y,
-                w,
-                h,
+                WS_OVERLAPPED
+                    | WS_CAPTION
+                    | WS_SYSMENU
+                    | WS_MINIMIZEBOX
+                    | WS_MAXIMIZEBOX
+                    | WS_THICKFRAME
+                    | WS_CLIPCHILDREN,
+                0,
+                0,
+                1140,
+                760,
                 None,
                 None,
                 hinst,
@@ -324,6 +328,13 @@ impl SettingsWindow {
 
             let dpi_raw = GetDpiForWindow(hwnd);
             let dpi = if dpi_raw == 0 { 1.0 } else { dpi_raw as f32 / 96.0 };
+
+            // Size window in DIPs scaled by actual monitor DPI, clamped cleanly inside screen
+            let w = ((1160.0 * dpi).round() as i32).min(sw - (48.0 * dpi).round() as i32);
+            let h = ((780.0 * dpi).round() as i32).min(sh - (64.0 * dpi).round() as i32);
+            let x = ((sw - w) / 2).max(0);
+            let y = ((sh - h) / 2).max(0);
+            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 
             let face = to_wide("Segoe UI");
             let edit_font = CreateFontW(
@@ -347,6 +358,8 @@ impl SettingsWindow {
             let edit_doubletap = create_dark_edit(hwnd, hinst, edit_font, ID_EDIT_DOUBLETAP, false, false);
             let edit_hotwords = create_dark_edit(hwnd, hinst, edit_font, ID_EDIT_HOTWORDS, true, false);
             let edit_search = create_dark_edit(hwnd, hinst, edit_font, ID_EDIT_SEARCH, false, false);
+            let search_cue = to_wide("Search transcripts or apps…");
+            SendMessageW(edit_search, EM_SETCUEBANNER, WPARAM(1), LPARAM(search_cue.as_ptr() as isize));
             let edit_transcript = create_dark_edit(hwnd, hinst, edit_font, ID_EDIT_TRANSCRIPT, true, true);
 
             let mut state = Box::new(WindowState {
@@ -798,9 +811,11 @@ unsafe fn layout_native_edits(st: &mut WindowState) {
 
         match st.page {
             NavPage::General => {
-                let x = content_x + px(480.0);
-                let y = card_top + px(352.0);
-                let _ = MoveWindow(st.edit_doubletap, x, y, px(84.0), px(28.0), true);
+                let inner_x = content_x + px(24.0);
+                let main_y = card_top + px(82.0) + px(14.0);
+                let x = inner_x + px(176.0);
+                let y = main_y + px(278.0);
+                let _ = MoveWindow(st.edit_doubletap, x, y, px(84.0), px(26.0), true);
                 let _ = ShowWindow(st.edit_doubletap, SW_SHOW);
             }
             NavPage::Model => {
@@ -816,21 +831,23 @@ unsafe fn layout_native_edits(st: &mut WindowState) {
                 let _ = ShowWindow(st.edit_hotwords, SW_SHOW);
             }
             NavPage::History => {
-                let search_w = (content_w - px(262.0)).max(px(180.0));
-                let _ = MoveWindow(st.edit_search, content_x + px(12.0), card_top + px(8.0), search_w - px(24.0), px(24.0), true);
+                let fail_w = px(106.0);
+                let clear_w = px(118.0);
+                let search_w = (content_w - fail_w - clear_w - px(20.0)).max(px(120.0));
+                let _ = MoveWindow(st.edit_search, content_x + px(12.0), card_top + px(8.0), (search_w - px(24.0)).max(px(80.0)), px(24.0), true);
                 let _ = ShowWindow(st.edit_search, SW_SHOW);
 
                 let split_y = card_top + px(54.0);
                 let split_h = (ch - split_y - px(44.0)).max(px(200.0));
-                let left_w = ((content_w as f32) * 0.44).round() as i32;
+                let left_w = ((content_w as f32) * 0.42).round() as i32;
                 let right_x = content_x + left_w + px(16.0);
-                let right_w = (content_w - left_w - px(16.0)).max(px(200.0));
+                let right_w = (content_w - left_w - px(16.0)).max(px(220.0));
                 let text_h = (split_h - px(198.0)).max(px(90.0));
                 let _ = MoveWindow(
                     st.edit_transcript,
                     right_x + px(22.0),
                     split_y + px(70.0),
-                    right_w - px(44.0),
+                    (right_w - px(44.0)).max(px(120.0)),
                     text_h,
                     true,
                 );
@@ -1159,7 +1176,7 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
 
                 // Main Get Started card below KPIs
                 let main_y = card_top + kpi_h + px(14.0);
-                let card_h = px(366.0);
+                let card_h = px(382.0);
                 draw_round_card(
                     pixels, w, h, content_x, main_y, content_w, card_h, 10.0 * s,
                     (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
@@ -1206,37 +1223,37 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                     "Segoe UI", px(12.0), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
                 ));
 
-                // Hands-free section
+                // Hands-free section (stacked rows so it never overlaps at any window width)
                 text_ops.push(TextOp::new(
-                    RECT { left: inner_x, top: main_y + px(210.0), right: inner_x + inner_w, bottom: main_y + px(234.0) },
+                    RECT { left: inner_x, top: main_y + px(208.0), right: inner_x + inner_w, bottom: main_y + px(232.0) },
                     "Hands-free recording",
                     "Segoe UI", px(16.0), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
                 ));
                 draw_checkbox(
                     pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
-                    inner_x, main_y + px(258.0),
+                    inner_x, main_y + px(242.0),
                     "Hands-free double-tap recording",
                     st.draft_hands_free,
                     st.hover == Some(ClickTarget::ToggleHandsFree),
                     ClickTarget::ToggleHandsFree,
                 );
                 text_ops.push(TextOp::new(
-                    RECT { left: content_x + px(300.0), top: main_y + px(256.0), right: content_x + px(474.0), bottom: main_y + px(284.0) },
+                    RECT { left: inner_x, top: main_y + px(276.0), right: inner_x + px(170.0), bottom: main_y + px(306.0) },
                     "Double-tap window (ms):",
                     "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 ));
                 draw_round_card(
                     pixels, w, h,
-                    content_x + px(478.0), main_y + px(254.0), px(88.0), px(32.0), 6.0 * s,
+                    inner_x + px(174.0), main_y + px(276.0), px(88.0), px(30.0), 6.0 * s,
                     (0x23, 0x23, 0x29), (0x3D, 0x3D, 0x48),
                 );
 
                 // Save button + status
                 let btn_r = RECT {
                     left: inner_x,
-                    top: main_y + px(306.0),
+                    top: main_y + px(324.0),
                     right: inner_x + px(130.0),
-                    bottom: main_y + px(342.0),
+                    bottom: main_y + px(360.0),
                 };
                 draw_button(
                     pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
@@ -1247,7 +1264,7 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 text_ops.push(TextOp::new(
                     RECT { left: btn_r.right + px(16.0), top: btn_r.top, right: inner_x + inner_w, bottom: btn_r.bottom },
                     &st.feedback_msg,
-                    "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 ));
             }
             NavPage::Shortcuts => {
@@ -1615,8 +1632,10 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 ));
             }
             NavPage::History => {
-                // Search bar + Failed-only chip + Clear button
-                let search_w = (content_w - px(262.0)).max(px(180.0));
+                // Search bar + Failed-only chip + Clear button (responsive widths)
+                let fail_w = px(106.0);
+                let clear_w = px(118.0);
+                let search_w = (content_w - fail_w - clear_w - px(20.0)).max(px(120.0));
                 draw_round_card(
                     pixels, w, h, content_x, card_top, search_w, px(38.0), 7.0 * s,
                     (0x23, 0x23, 0x29), (0x38, 0x38, 0x44),
@@ -1624,7 +1643,7 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 let fail_r = RECT {
                     left: content_x + search_w + px(10.0),
                     top: card_top,
-                    right: content_x + search_w + px(120.0),
+                    right: content_x + search_w + px(10.0) + fail_w,
                     bottom: card_top + px(38.0),
                 };
                 draw_chip(
@@ -1648,9 +1667,9 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
 
                 let split_y = card_top + px(54.0);
                 let split_h = (h - split_y - px(44.0)).max(px(200.0));
-                let left_w = ((content_w as f32) * 0.44).round() as i32;
+                let left_w = ((content_w as f32) * 0.42).round() as i32;
                 let right_x = content_x + left_w + px(16.0);
-                let right_w = (content_w - left_w - px(16.0)).max(px(200.0));
+                let right_w = (content_w - left_w - px(16.0)).max(px(220.0));
 
                 // Left list card
                 draw_round_card(
@@ -1738,21 +1757,27 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 );
 
                 let act_y = split_y + px(84.0) + text_h;
-                let copy_r = RECT { left: right_x + px(20.0), top: act_y, right: right_x + px(152.0), bottom: act_y + px(36.0) };
+                let btn_gap = px(8.0);
+                let avail_w = (right_w - px(40.0) - btn_gap * 2).max(px(150.0));
+                let copy_w = ((avail_w as f32) * 0.37).round() as i32;
+                let raw_w = ((avail_w as f32) * 0.38).round() as i32;
+                let del_w = (avail_w - copy_w - raw_w).max(px(48.0));
+
+                let copy_r = RECT { left: right_x + px(20.0), top: act_y, right: right_x + px(20.0) + copy_w, bottom: act_y + px(36.0) };
                 draw_button(
                     pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
                     copy_r, "Copy cleaned", true,
                     st.hover == Some(ClickTarget::CopyTranscript),
                     ClickTarget::CopyTranscript,
                 );
-                let raw_r = RECT { left: copy_r.right + px(8.0), top: act_y, right: copy_r.right + px(136.0), bottom: act_y + px(36.0) };
+                let raw_r = RECT { left: copy_r.right + btn_gap, top: act_y, right: copy_r.right + btn_gap + raw_w, bottom: act_y + px(36.0) };
                 draw_button(
                     pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
                     raw_r, "Copy raw Peel", false,
                     st.hover == Some(ClickTarget::CopyRawTranscript),
                     ClickTarget::CopyRawTranscript,
                 );
-                let del_r = RECT { left: raw_r.right + px(8.0), top: act_y, right: raw_r.right + px(116.0), bottom: act_y + px(36.0) };
+                let del_r = RECT { left: raw_r.right + btn_gap, top: act_y, right: raw_r.right + btn_gap + del_w, bottom: act_y + px(36.0) };
                 draw_button(
                     pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
                     del_r, "Delete", false,
@@ -1842,10 +1867,12 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                     "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_WORDBREAK,
                 ));
 
+                let p_gap = px(10.0);
+                let p_btn_w = ((inner_w - p_gap * 2) / 3).min(px(164.0)).max(px(108.0));
                 let save_r = RECT {
                     left: inner_x,
                     top: card_top + px(252.0),
-                    right: inner_x + px(142.0),
+                    right: inner_x + p_btn_w,
                     bottom: card_top + px(288.0),
                 };
                 draw_button(
@@ -1855,9 +1882,9 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                     ClickTarget::SavePrivacy,
                 );
                 let del_all_r = RECT {
-                    left: save_r.right + px(10.0),
+                    left: save_r.right + p_gap,
                     top: save_r.top,
-                    right: save_r.right + px(158.0),
+                    right: save_r.right + p_gap + p_btn_w,
                     bottom: save_r.bottom,
                 };
                 draw_button(
@@ -1867,9 +1894,9 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                     ClickTarget::ClearHistory,
                 );
                 let open_r = RECT {
-                    left: del_all_r.right + px(10.0),
+                    left: del_all_r.right + p_gap,
                     top: save_r.top,
-                    right: del_all_r.right + px(158.0),
+                    right: del_all_r.right + p_gap + p_btn_w,
                     bottom: save_r.bottom,
                 };
                 draw_button(
@@ -2142,13 +2169,13 @@ fn draw_chip(
         },
     );
     text_ops.push(TextOp::new(
-        rect,
+        RECT { left: rect.left + (4.0 * s) as i32, top: rect.top, right: rect.right - (4.0 * s) as i32, bottom: rect.bottom },
         label,
         "Segoe UI",
         (11.5 * s).round() as i32,
         if selected { FW_SEMIBOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
         if selected { rgb(0xFF, 0xB1, 0x8C) } else { rgb(0xD8, 0xD4, 0xCC) },
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     ));
     hit_boxes.push(HitBox { rect, target });
 }
@@ -2181,13 +2208,13 @@ fn draw_button(
         );
     }
     text_ops.push(TextOp::new(
-        rect,
+        RECT { left: rect.left + (6.0 * s) as i32, top: rect.top, right: rect.right - (6.0 * s) as i32, bottom: rect.bottom },
         label,
         "Segoe UI",
         (13.0 * s).round() as i32,
         if accent { FW_SEMIBOLD.0 as i32 } else { FW_MEDIUM.0 as i32 },
         if accent { rgb(0x23, 0x11, 0x08) } else { rgb(0xF2, 0xF0, 0xEC) },
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     ));
     hit_boxes.push(HitBox { rect, target });
 }
@@ -2371,6 +2398,63 @@ unsafe extern "system" fn main_wnd_proc(
                     paint_main_window(&mut *ptr, hdc);
                 }
                 let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_GETMINMAXINFO => {
+                if lparam.0 != 0 {
+                    let dpi = if !ptr.is_null() { (*ptr).dpi } else { 1.0 };
+                    let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                    mmi.ptMinTrackSize.x = (920.0 * dpi).round() as i32;
+                    mmi.ptMinTrackSize.y = (640.0 * dpi).round() as i32;
+                }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let new_dpi = (wparam.0 & 0xFFFF) as f32;
+                    if new_dpi > 0.0 {
+                        st.dpi = new_dpi / 96.0;
+                        let face = to_wide("Segoe UI");
+                        let new_font = CreateFontW(
+                            (-14.0 * st.dpi).round() as i32,
+                            0,
+                            0,
+                            0,
+                            FW_NORMAL.0 as i32,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            CLEARTYPE_QUALITY.0 as u32,
+                            0,
+                            pcwstr(&face),
+                        );
+                        if !new_font.is_invalid() {
+                            for e in [st.edit_doubletap, st.edit_hotwords, st.edit_search, st.edit_transcript] {
+                                SendMessageW(e, WM_SETFONT, WPARAM(new_font.0 as usize), LPARAM(1));
+                            }
+                            let _ = DeleteObject(st.edit_font);
+                            st.edit_font = new_font;
+                        }
+                    }
+                    if lparam.0 != 0 {
+                        let r = &*(lparam.0 as *const RECT);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            r.left,
+                            r.top,
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    layout_native_edits(st);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 LRESULT(0)
             }
             WM_SIZE => {

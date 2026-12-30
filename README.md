@@ -1,37 +1,48 @@
 # FlowLocal
 
-FlowLocal is a Windows 11 x64 WPF dictation app. Hold the global shortcut, speak, and release to insert **only your recognized speech** into the active target. Recognition, speaker diarization, and voice matching run locally on CPU. There is no transcript cleanup or language-model rewrite; the inserted text is the raw Multitalker transcript.
+FlowLocal is a fast, native Windows 11 x64 push-to-talk dictation app written in Rust and powered by [Peel Listen 1](https://huggingface.co/BananaPeelLabs/peel-listen-1) via `sherpa-onnx`.
+
+Hold the global shortcut (default `Ctrl+Win`), speak, and release to insert text directly into the active window. Speech recognition runs 100% locally on CPU — no cloud API, no GPU required, no separate LLM pass, and no deterministic text-rewriting heuristics.
+
+## Highlights
+
+- **Fast local CPU inference**: Uses Peel Listen 1 (`71mb` INT8 default, or `46mb` INT4), a 65M-parameter Zipformer transducer that transcribes 10 seconds of speech in ~0.2 seconds on a normal CPU.
+- **Native Rust Windows app**: Lightweight Win32 floating status pill (non-activating, draggable), system tray icon, WASAPI microphone capture with automatic resampling to 16 kHz mono, global `WH_KEYBOARD_LL` push-to-talk + double-tap hands-free mode, and safe clipboard/Unicode text insertion.
+- **Hotword boosting**: Add custom names and technical terms in Settings to bias beam search toward them.
+- **Local history**: SQLite history at `%LOCALAPPDATA%\FlowLocal\history.db` (30-day retention).
 
 ## Requirements
 
-- Windows 11 x64 and a working microphone with desktop-app permission.
-- .NET 9 SDK and Rust/Cargo to build from source. Packaged releases include the .NET runtime and the native worker.
-- Internet access once to download the speech and speaker models. Runtime inference stays on the PC. The app downloads models at first initialization into `%LOCALAPPDATA%\FlowLocal\Models` (set `FLOWLOCAL_MODELS_DIR` to use another directory).
-- Enough free space and RAM for the INT8 Multitalker Parakeet encoder/decoder, Sortformer v2.1, and ECAPA speaker verifier ONNX models.
-
-## Enroll your voice
-
-Open **System status → Your voice → Enroll my voice**. Speak alone near the microphone for the 11-second recording; at least eight seconds of sufficiently audible speech are required. The 192-dimensional voice embedding is stored at `%LOCALAPPDATA%\FlowLocal\user-embedding.json`; it can be replaced by enrolling again. Audio for enrollment is not uploaded. Dictation refuses to start without enrollment.
-
-During dictation, [Sortformer v2.1](https://huggingface.co/altunenes/parakeet-rs) identifies up to four simultaneous speaker tracks, and [Multitalker Parakeet Streaming INT8](https://huggingface.co/smcleod/multitalker-parakeet-streaming-0.6b-v1-onnx-int8) transcribes tracks continuously via [parakeet-rs](https://github.com/altunenes/parakeet-rs). A local [ECAPA-TDNN speaker embedding](https://huggingface.co/vedk00/ecapa-voxceleb-speaker-embedding-onnx) compares clean non-overlapping speech against the enrollment. Only a verified speaker channel can contribute text; ambiguous/overlapping speech is not used to establish identity. If no confident match occurs, nothing is inserted. This is speaker filtering, not a security-grade biometric authentication system; noisy, short, or changing voices can be missed or falsely matched.
+- Windows 10/11 x64 and a working microphone.
+- Rust toolchain (`cargo`, MSVC build tools) to build from source.
+- Internet access once on first launch to download the Peel Listen 1 model files (~71 MB) into `%LOCALAPPDATA%\FlowLocal\Models\peel-listen-1` (override with `FLOWLOCAL_MODELS_DIR`).
 
 ## Build and run
 
 From the repository root in PowerShell:
 
 ```powershell
-dotnet restore .\FlowLocal.slnx
-dotnet build .\FlowLocal.slnx -c Release
-dotnet test .\FlowLocal.slnx -c Release
-dotnet run --project .\src\FlowLocal.App\FlowLocal.App.csproj -c Release
+cargo test
+cargo run --release
 ```
 
-Builds require Rust/Cargo on `PATH` and compile the native worker. To package a self-contained release, install Inno Setup 6 and run `./pack.ps1 -Configuration Release -Version X.Y.Z`. Use `-PortableOnly` to publish without Inno Setup. The app and native worker reside in the output together; first-run model acquisition happens in the worker, not in the installer.
+### CLI benchmark
 
-## History and privacy
+You can benchmark Peel Listen 1 on any WAV file directly from the terminal:
 
-Recordings and raw transcripts remain in `%LOCALAPPDATA%\FlowLocal`; History supports copying or pasting the raw text, retrying recognition from saved audio, and deleting entries. Older rows can still display prior cleaned text, but new dictations do not create it. The app never automatically presses Enter in a target. On uninstall, the local history, models, and voice embedding are removed.
+```powershell
+cargo run --release -- --bench path\to\sample.wav
+# Optional flags: --46mb, --words "FlowLocal,Kubernetes"
+```
 
-The app checks GitHub Releases for signed update metadata and verifies the downloaded setup SHA-256 before launching it. First-run model downloads and update checks require network access; speech and transcripts do not leave the local worker.
+## Packaging
 
-For manual coverage and measured performance, see [compatibility](docs/manual-compatibility.md), [performance](docs/performance-measurements.md), and [known limitations](docs/known-limitations.md). These are procedures, not completed benchmark claims.
+To build a portable release (or an Inno Setup 6 installer):
+
+```powershell
+.\pack.ps1 -Version 2.0.0 -PortableOnly
+# Or with Inno Setup 6 installed:
+.\pack.ps1 -Version 2.0.0
+```
+
+See [docs/architecture.md](docs/architecture.md) for module details.

@@ -1,23 +1,7 @@
-# Build outputs
-bin/
-obj/
-artifacts/
-src/FlowLocal.AsrWorker/native/target/
-
-# IDE
-.vs/
-.idea/
-*.user
-*.suo
-
-# Test results
-TestResults/
-*.trx
-
-# Logs & local data
+/target/
+/artifacts/
 *.log
-app-settings.json
-
-# OS
+*.tmp
+*.download
+.DS_Store
 Thumbs.db
-Desktop.ini

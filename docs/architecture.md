@@ -1,38 +1,31 @@
 # Architecture
 
-FlowLocal is a Windows 11 x64 WPF tray app targeting .NET 9. `FlowLocal.Core` contains contracts, models, and state transitions; `FlowLocal.App` contains the UI and Windows integrations; `FlowLocal.AsrWorker` owns the native inference process. Composition lives in `App.OnStartup` without a DI container.
+FlowLocal is a single native Windows x64 Rust binary (`flowlocal.exe`) bundled with the `sherpa-onnx` and `onnxruntime` CPU shared libraries.
 
 ## Dictation flow
 
 ```mermaid
 flowchart LR
-  K[Global shortcut] --> C[DictationController]
-  C --> T[Capture foreground target]
-  C --> A[WASAPI PCM16 capture]
-  A --> W[Saved WAV for recovery]
-  A --> R[MultitalkerAsrService stdio]
-  R --> N[Native parakeet-rs worker]
-  N --> S[Sortformer v2.1 activity]
-  N --> M[Multitalker Parakeet INT8 streaming ASR]
-  S --> E[ECAPA voice matching]
-  M --> F[Authenticated speaker raw text]
-  E --> F
-  F --> I[Revalidate target and insert]
-  C --> H[(SQLite history)]
+  K["Global WH_KEYBOARD_LL Hook"] --> SM["RecordingStateMachine"]
+  SM --> T["ActiveTarget snapshot"]
+  SM --> A["WASAPI capture (cpal) -> 16 kHz mono f32"]
+  A --> P["PeelEngine (sherpa-onnx Zipformer)"]
+  P --> I["Safe target restore + paste / SendInput"]
+  P --> H["SQLite history"]
 ```
 
-On shortcut-down, the controller snapshots the foreground target, creates a history row and WAV recording, starts the ASR session, then captures 16 kHz mono PCM. Context/style and coding-harness signals can still be recorded as metadata; they do **not** rewrite the transcript. Shortcut-up stops capture, finalizes ASR, and passes the raw authenticated-speaker text directly to the existing safe insertion pipeline. Empty/no-match results fail rather than inserting other voices. `ActiveTargetTracker` validates process, integrity, and focused element before insertion. The insertion service uses UI Automation, transactional clipboard paste, or Unicode `SendInput` where safe; terminal targets use paste only. It does not press Enter.
+1. **Shortcut down** (`src/hotkey.rs`, `src/state.rs`): Snapshots the foreground window, process ID, terminal status, and process integrity level (`src/target.rs`), then starts in-memory WASAPI microphone capture (`src/audio.rs`) in the device's native format and resamples to 16 kHz mono `f32`.
+2. **Shortcut up** (or second tap in hands-free mode): Stops capture and sends the audio buffer to the resident ASR worker thread (`src/model.rs`).
+3. **Inference** (`src/model.rs`): Splits clips longer than 25 seconds at the quietest window between 15 s and 25 s, pads clips shorter than 1 second, decodes with `sherpa-onnx` (`modified_beam_search`, optional hotwords), and decodes Peel's inline control tokens (`<cap>`, `<upp>`, `<.>`, `<,>`, `<?>`). No deterministic rewrite rules are applied.
+4. **Insertion** (`src/insert.rs`): Validates the target window is still alive and same-or-lower integrity, waits for held modifier keys to release, pastes transactionally via clipboard (`Ctrl+V`, or `Shift+Insert` for terminals) and restores previous clipboard text, falling back to Unicode `SendInput` (non-terminals) or clipboard-only recovery. Never presses Enter.
 
-## Worker and speaker boundary
+## Modules
 
-The C# worker downloads pinned ONNX assets into `%LOCALAPPDATA%\FlowLocal\Models` and forwards JSON-line commands and events to `flowlocal-asr-native.exe`. The native worker keeps its ONNX sessions resident. The vendored parakeet-rs Multitalker pipeline consumes 1.12-second streaming audio windows, uses 80 ms Sortformer activity frames expanded onto 10 ms ASR feature frames, and maintains per-speaker decoder state. During enrollment, the ECAPA verifier stores a normalized 192-dimensional embedding under `%LOCALAPPDATA%\FlowLocal\user-embedding.json`; only an embedding is persisted. During dictation, it accumulates high-confidence, sole-speaker frames, compares three-second windows to enrollment, and authorizes a speaker channel when confidence is sufficient. Tokens before the matched span are excluded. Partial and final events carry only that channel's text.
-
-Model inference runs locally; first acquisition needs network. Speaker matching is a best-effort filter rather than an authentication guarantee. Short, noisy, similar, or overlapping voices may fail verification. Re-enrollment replaces the local embedding; enrollment requires audible speech.
-
-## Persistence and UI
-
-`SqliteHistoryRepository` stores recording state, raw transcript, timestamps, target metadata, durations, errors, and retry counts. Older cleaned-text columns remain readable for existing history, but new sessions do not run cleanup. Recordings are stored at `%LOCALAPPDATA%\FlowLocal\Recordings\<session-id>.wav`. Crash recovery scans interrupted entries. History can retry ASR or insertion, copy/paste raw text, play/export audio, or delete data. Retention defaults to seven days for audio and thirty days for transcripts.
-
-The Settings **System status** page exposes local voice enrollment and ASR status. Startup initializes history and the resident worker; shortcut recording is disabled if a model fails. The overlay shows recording, transcription, target restoration, insertion, and failure states without intentionally taking permanent focus.
-
-Audio and transcripts remain under the current Windows user's profile, unencrypted and accessible to that user and administrators. Browser context is reduced to a domain; target identity is revalidated before injection. Older style and coding-harness settings still classify and annotate history, not the resulting text.
+- `src/main.rs` — Single-instance Win32 host message loop, ASR worker thread, and `--bench` CLI runner.
+- `src/model.rs` — Hugging Face first-run downloader, Windows ASCII short-path handling, resident `PeelEngine`.
+- `src/audio.rs` — WASAPI input capture, RMS meter, linear resampler, and WAV reader for benchmarking.
+- `src/hotkey.rs` — Dedicated `WH_KEYBOARD_LL` thread tracking configurable modifier chords + Escape cancel.
+- `src/state.rs` — Push-to-talk + double-tap hands-free state machine.
+- `src/target.rs` & `src/insert.rs` — Target validation, focus restoration, transactional clipboard paste, and Unicode `SendInput`.
+- `src/settings.rs` & `src/history.rs` — Atomic JSON settings (`%LOCALAPPDATA%\FlowLocal\settings.json`) and SQLite history (`history.db`).
+- `src/ui/` — Layered anti-aliased floating pill (`overlay.rs`), system tray icon/menu (`tray.rs`), and native Win32 Settings & History window (`settings_window.rs`).

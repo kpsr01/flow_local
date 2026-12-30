@@ -1,0 +1,166 @@
+use crate::settings::{AppSettings, ModelVariant};
+use crate::ui::{pcwstr, to_wide};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, IDI_APPLICATION, LoadIconW,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW,
+    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WM_NULL,
+};
+
+pub const WM_TRAY_ICON: u32 = 0x8000 + 1;
+const TRAY_UID: u32 = 1;
+
+pub const CMD_OPEN_SETTINGS: u32 = 1001;
+pub const CMD_COPY_LAST: u32 = 1002;
+pub const CMD_TOGGLE_HANDS_FREE: u32 = 1003;
+pub const CMD_MODEL_71MB: u32 = 1004;
+pub const CMD_MODEL_46MB: u32 = 1005;
+pub const CMD_QUIT: u32 = 1006;
+
+pub struct TrayIcon {
+    hwnd: HWND,
+    added: bool,
+}
+
+impl TrayIcon {
+    pub fn add(hwnd: HWND, tooltip: &str) -> Result<Self, String> {
+        unsafe {
+            let icon = load_app_icon();
+            let mut data = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: TRAY_UID,
+                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                uCallbackMessage: WM_TRAY_ICON,
+                hIcon: icon,
+                ..Default::default()
+            };
+            write_tip(&mut data.szTip, tooltip);
+            if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+                return Err("Shell_NotifyIconW(NIM_ADD) failed".into());
+            }
+            Ok(Self { hwnd, added: true })
+        }
+    }
+
+    pub fn set_tooltip(&self, tooltip: &str) {
+        if !self.added {
+            return;
+        }
+        unsafe {
+            let mut data = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: TRAY_UID,
+                uFlags: NIF_TIP,
+                ..Default::default()
+            };
+            write_tip(&mut data.szTip, tooltip);
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
+
+    pub fn show_menu(&self, settings: &AppSettings, status_line: &str) -> Option<u32> {
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return None;
+            };
+            let header = to_wide(status_line);
+            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, pcwstr(&header));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+
+            let open_lbl = to_wide("Open FlowLocal");
+            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS as usize, pcwstr(&open_lbl));
+
+            let copy_lbl = to_wide("Copy Last Transcript");
+            let _ = AppendMenuW(menu, MF_STRING, CMD_COPY_LAST as usize, pcwstr(&copy_lbl));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+
+            let hf_flag = if settings.hands_free_enabled {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let hf_lbl = to_wide("Double-Tap Hands-Free");
+            let _ = AppendMenuW(menu, MF_STRING | hf_flag, CMD_TOGGLE_HANDS_FREE as usize, pcwstr(&hf_lbl));
+
+            let m71_flag = if settings.model_variant == ModelVariant::Int8_71Mb {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let m71_lbl = to_wide("Model: Peel 71 MB (INT8)");
+            let _ = AppendMenuW(menu, MF_STRING | m71_flag, CMD_MODEL_71MB as usize, pcwstr(&m71_lbl));
+
+            let m46_flag = if settings.model_variant == ModelVariant::Int4_46Mb {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let m46_lbl = to_wide("Model: Peel 46 MB (INT4)");
+            let _ = AppendMenuW(menu, MF_STRING | m46_flag, CMD_MODEL_46MB as usize, pcwstr(&m46_lbl));
+
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            let quit_lbl = to_wide("Quit FlowLocal");
+            let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, pcwstr(&quit_lbl));
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let selected = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                None,
+            );
+            let _ = PostMessageW(self.hwnd, WM_NULL, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+            let _ = DestroyMenu(menu);
+
+            let cmd = selected.0 as u32;
+            if cmd != 0 { Some(cmd) } else { None }
+        }
+    }
+}
+
+impl Drop for TrayIcon {
+    fn drop(&mut self) {
+        if self.added {
+            unsafe {
+                let data = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: self.hwnd,
+                    uID: TRAY_UID,
+                    ..Default::default()
+                };
+                let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            }
+            self.added = false;
+        }
+    }
+}
+
+unsafe fn load_app_icon() -> HICON {
+    unsafe {
+        if let Ok(hmod) = GetModuleHandleW(None)
+            && let Ok(icon) = LoadIconW(hmod, windows::core::PCWSTR(1 as *const u16))
+        {
+            return icon;
+        }
+        LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+    }
+}
+
+fn write_tip(dest: &mut [u16; 128], text: &str) {
+    dest.fill(0);
+    for (i, unit) in text.encode_utf16().take(127).enumerate() {
+        dest[i] = unit;
+    }
+}

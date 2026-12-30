@@ -1,0 +1,1826 @@
+use crate::audio::list_input_devices;
+use crate::history::HistoryEntry;
+use crate::settings::{AppSettings, ModelVariant, app_data_dir, models_dir};
+use crate::ui::{pcwstr, to_wide};
+use std::ptr;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CLEARTYPE_QUALITY, CreateCompatibleDC,
+    CreateDIBSection, CreateFontW, CreateSolidBrush, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
+    DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, InvalidateRect,
+    PAINTSTRUCT, SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetTextColor, StretchDIBits,
+    TRANSPARENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GetClientRect, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDC_HAND, IsWindow,
+    LoadCursorW, MoveWindow, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WM_SIZE, WNDCLASSW,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WS_THICKFRAME, WS_VSCROLL,
+};
+
+const WINDOW_CLASS: &str = "FlowLocalMainWindow";
+
+const ID_EDIT_DOUBLETAP: i32 = 301;
+const ID_EDIT_HOTWORDS: i32 = 302;
+const ID_EDIT_SEARCH: i32 = 303;
+const ID_EDIT_TRANSCRIPT: i32 = 304;
+const EN_CHANGE: u32 = 0x0300;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NavPage {
+    General,
+    History,
+    Shortcuts,
+    Microphone,
+    Model,
+    Status,
+}
+
+const NAV_ITEMS: [(NavPage, &str, &str, &str); 6] = [
+    (
+        NavPage::General,
+        "Get started",
+        "Start dictating and choose how recordings behave.",
+        "\u{E768}",
+    ),
+    (
+        NavPage::History,
+        "History",
+        "Find, review, copy, and recover past dictations.",
+        "\u{E81C}",
+    ),
+    (
+        NavPage::Shortcuts,
+        "Keyboard shortcut",
+        "Choose the keys that activate push-to-talk.",
+        "\u{E765}",
+    ),
+    (
+        NavPage::Microphone,
+        "Microphone",
+        "Use the Windows default input or choose a device.",
+        "\u{E720}",
+    ),
+    (
+        NavPage::Model,
+        "Speech model",
+        "Choose the local Peel Listen 1 model and boosted hotwords.",
+        "\u{E7F5}",
+    ),
+    (
+        NavPage::Status,
+        "System status",
+        "Check local speech model, runtime, and storage.",
+        "\u{E9D9}",
+    ),
+];
+
+pub enum SettingsUiEvent {
+    Save(AppSettings),
+    CopyHistory(String),
+    DeleteHistory(i64),
+    ClearHistory,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClickTarget {
+    Nav(NavPage),
+    ToggleHandsFree,
+    SaveGeneral,
+    ToggleModifier(usize),
+    ApplyShortcut,
+    ResetShortcut,
+    ToggleFollowDefaultMic,
+    SelectMic(usize),
+    RefreshMics,
+    OpenSoundSettings,
+    SelectModel(ModelVariant),
+    SaveModel,
+    HistoryRow(usize),
+    CopyTranscript,
+    DeleteTranscript,
+    ClearHistory,
+    OpenDataFolder,
+}
+
+#[derive(Clone, Copy)]
+struct HitBox {
+    rect: RECT,
+    target: ClickTarget,
+}
+
+struct WindowState {
+    hwnd: HWND,
+    dpi: f32,
+    page: NavPage,
+    settings: AppSettings,
+    draft_mods: [bool; 4],
+    draft_hands_free: bool,
+    draft_follow_default_mic: bool,
+    draft_mic: Option<String>,
+    draft_model: ModelVariant,
+    mic_names: Vec<String>,
+    history: Vec<HistoryEntry>,
+    filtered_indices: Vec<usize>,
+    selected_history: Option<usize>,
+    history_scroll: i32,
+    status_line: String,
+    feedback_msg: String,
+    hover: Option<ClickTarget>,
+    hit_boxes: Vec<HitBox>,
+    // Native dark edit boxes positioned dynamically for active page
+    edit_doubletap: HWND,
+    edit_hotwords: HWND,
+    edit_search: HWND,
+    edit_transcript: HWND,
+    edit_font: HFONT,
+    edit_brush: HBRUSH,
+    on_event: Box<dyn Fn(SettingsUiEvent)>,
+}
+
+pub struct SettingsWindow {
+    hwnd: HWND,
+    state_ptr: *mut WindowState,
+}
+
+impl SettingsWindow {
+    pub fn show_or_focus(
+        slot: &mut Option<Self>,
+        settings: &AppSettings,
+        history: &[HistoryEntry],
+        status: &str,
+        on_event: Box<dyn Fn(SettingsUiEvent)>,
+    ) {
+        if let Some(existing) = slot.as_mut() {
+            if unsafe { IsWindow(existing.hwnd).as_bool() } {
+                existing.refresh(settings, history, status);
+                unsafe {
+                    let _ = ShowWindow(existing.hwnd, SW_SHOW);
+                    let _ = SetForegroundWindow(existing.hwnd);
+                }
+                return;
+            }
+            *slot = None;
+        }
+        if let Ok(win) = Self::create(settings, history, status, on_event) {
+            *slot = Some(win);
+        }
+    }
+
+    pub fn refresh(&mut self, settings: &AppSettings, history: &[HistoryEntry], status: &str) {
+        if self.state_ptr.is_null() || !unsafe { IsWindow(self.hwnd).as_bool() } {
+            return;
+        }
+        unsafe {
+            let st = &mut *self.state_ptr;
+            st.sync_from_app(settings, history, status);
+            layout_native_edits(st);
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    fn create(
+        settings: &AppSettings,
+        history: &[HistoryEntry],
+        status: &str,
+        on_event: Box<dyn Fn(SettingsUiEvent)>,
+    ) -> Result<Self, String> {
+        unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None)
+                .map_err(|e| format!("GetModuleHandleW failed: {e}"))?
+                .into();
+            let class_name = to_wide(WINDOW_CLASS);
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(main_wnd_proc),
+                hInstance: hinst,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: pcwstr(&class_name),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+
+            let sw = GetSystemMetrics(SM_CXSCREEN).max(1280);
+            let sh = GetSystemMetrics(SM_CYSCREEN).max(800);
+            let w = (1060).min(sw - 60);
+            let h = (740).min(sh - 80);
+            let x = (sw - w) / 2;
+            let y = (sh - h) / 2;
+
+            let title = to_wide("FlowLocal");
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                pcwstr(&class_name),
+                pcwstr(&title),
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME | WS_CLIPCHILDREN,
+                x,
+                y,
+                w,
+                h,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .map_err(|e| format!("CreateWindowExW main window failed: {e}"))?;
+
+            // Enable Windows 11 dark title bar
+            let dark: u32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const u32 as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+
+            let dpi_raw = GetDpiForWindow(hwnd);
+            let dpi = if dpi_raw == 0 { 1.0 } else { dpi_raw as f32 / 96.0 };
+
+            let face = to_wide("Segoe UI");
+            let edit_font = CreateFontW(
+                (-14.0 * dpi).round() as i32,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                CLEARTYPE_QUALITY.0 as u32,
+                0,
+                pcwstr(&face),
+            );
+            let edit_brush = CreateSolidBrush(rgb(0x23, 0x23, 0x29));
+
+            let edit_doubletap = create_dark_edit(hwnd, hinst, edit_font, ID_EDIT_DOUBLETAP, false, false);
+            let edit_hotwords = create_dark_edit(hwnd, hinst, edit_font, ID_EDIT_HOTWORDS, true, false);
+            let edit_search = create_dark_edit(hwnd, hinst, edit_font, ID_EDIT_SEARCH, false, false);
+            let edit_transcript = create_dark_edit(hwnd, hinst, edit_font, ID_EDIT_TRANSCRIPT, true, true);
+
+            let mut state = Box::new(WindowState {
+                hwnd,
+                dpi,
+                page: NavPage::General,
+                settings: settings.clone(),
+                draft_mods: mods_to_bools(&settings.shortcut_modifiers),
+                draft_hands_free: settings.hands_free_enabled,
+                draft_follow_default_mic: settings.microphone.is_none(),
+                draft_mic: settings.microphone.clone(),
+                draft_model: settings.model_variant,
+                mic_names: list_input_devices(),
+                history: history.to_vec(),
+                filtered_indices: (0..history.len()).collect(),
+                selected_history: if history.is_empty() { None } else { Some(0) },
+                history_scroll: 0,
+                status_line: status.to_string(),
+                feedback_msg: "Ready to dictate.".into(),
+                hover: None,
+                hit_boxes: Vec::new(),
+                edit_doubletap,
+                edit_hotwords,
+                edit_search,
+                edit_transcript,
+                edit_font,
+                edit_brush,
+                on_event,
+            });
+            state.populate_edit_values();
+            layout_native_edits(&mut state);
+
+            let state_ptr = Box::into_raw(state);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = InvalidateRect(hwnd, None, false);
+
+            Ok(Self { hwnd, state_ptr })
+        }
+    }
+}
+
+impl Drop for SettingsWindow {
+    fn drop(&mut self) {
+        unsafe {
+            if IsWindow(self.hwnd).as_bool() {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+            }
+            if !self.state_ptr.is_null() {
+                let st = Box::from_raw(self.state_ptr);
+                let _ = DeleteObject(st.edit_font);
+                let _ = DeleteObject(st.edit_brush);
+                self.state_ptr = ptr::null_mut();
+            }
+        }
+    }
+}
+
+impl WindowState {
+    fn sync_from_app(&mut self, settings: &AppSettings, history: &[HistoryEntry], status: &str) {
+        self.settings = settings.clone();
+        self.draft_mods = mods_to_bools(&settings.shortcut_modifiers);
+        self.draft_hands_free = settings.hands_free_enabled;
+        self.draft_follow_default_mic = settings.microphone.is_none();
+        self.draft_mic = settings.microphone.clone();
+        self.draft_model = settings.model_variant;
+        self.history = history.to_vec();
+        self.status_line = status.to_string();
+        self.rebuild_history_filter();
+        self.populate_edit_values();
+    }
+
+    fn populate_edit_values(&self) {
+        unsafe {
+            set_edit_text(self.edit_doubletap, &self.settings.double_tap_interval_ms.to_string());
+            set_edit_text(self.edit_hotwords, &self.settings.hotwords.join(", "));
+            self.update_transcript_box();
+        }
+    }
+
+    fn rebuild_history_filter(&mut self) {
+        let query = unsafe { get_edit_text(self.edit_search) }
+            .trim()
+            .to_ascii_lowercase();
+        self.filtered_indices = self
+            .history
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                query.is_empty()
+                    || e.transcript.to_ascii_lowercase().contains(&query)
+                    || e.target_app.to_ascii_lowercase().contains(&query)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if let Some(sel) = self.selected_history {
+            if !self.filtered_indices.contains(&sel) {
+                self.selected_history = self.filtered_indices.first().copied();
+            }
+        } else {
+            self.selected_history = self.filtered_indices.first().copied();
+        }
+        self.history_scroll = self
+            .history_scroll
+            .clamp(0, self.filtered_indices.len().saturating_sub(1) as i32);
+        unsafe {
+            self.update_transcript_box();
+        }
+    }
+
+    unsafe fn update_transcript_box(&self) {
+        let text = self
+            .selected_history
+            .and_then(|idx| self.history.get(idx))
+            .map(|e| {
+                if e.transcript.is_empty() {
+                    e.error.clone().unwrap_or_else(|| "(No speech detected)".into())
+                } else {
+                    e.transcript.clone()
+                }
+            })
+            .unwrap_or_default();
+        unsafe {
+            set_edit_text(self.edit_transcript, &text);
+        }
+    }
+
+    fn build_updated_settings(&self) -> AppSettings {
+        let mut mods = Vec::new();
+        let names = ["Ctrl", "Alt", "Shift", "Win"];
+        for (i, checked) in self.draft_mods.iter().enumerate() {
+            if *checked {
+                mods.push(names[i].to_string());
+            }
+        }
+        let dt_ms = unsafe { get_edit_text(self.edit_doubletap) }
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(self.settings.double_tap_interval_ms);
+        let hotwords: Vec<String> = unsafe { get_edit_text(self.edit_hotwords) }
+            .split([',', '\n', '\r'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        AppSettings {
+            shortcut_modifiers: mods,
+            hands_free_enabled: self.draft_hands_free,
+            double_tap_interval_ms: dt_ms,
+            model_variant: self.draft_model,
+            threads: self.settings.threads,
+            hotwords,
+            microphone: if self.draft_follow_default_mic {
+                None
+            } else {
+                self.draft_mic.clone()
+            },
+            overlay_left: self.settings.overlay_left,
+            overlay_top: self.settings.overlay_top,
+        }
+        .normalized()
+    }
+
+    fn handle_click(&mut self, target: ClickTarget) {
+        match target {
+            ClickTarget::Nav(p) => {
+                self.page = p;
+                if p == NavPage::Microphone {
+                    self.mic_names = list_input_devices();
+                }
+                if p == NavPage::History {
+                    self.rebuild_history_filter();
+                }
+                unsafe { layout_native_edits(self) };
+            }
+            ClickTarget::ToggleHandsFree => {
+                self.draft_hands_free = !self.draft_hands_free;
+            }
+            ClickTarget::SaveGeneral => {
+                let updated = self.build_updated_settings();
+                self.feedback_msg = "General settings saved.".into();
+                (self.on_event)(SettingsUiEvent::Save(updated));
+            }
+            ClickTarget::ToggleModifier(idx) => {
+                if idx < 4 {
+                    self.draft_mods[idx] = !self.draft_mods[idx];
+                }
+            }
+            ClickTarget::ApplyShortcut => {
+                let updated = self.build_updated_settings();
+                self.feedback_msg = format!("Push-to-talk chord set to {}.", updated.shortcut_label());
+                (self.on_event)(SettingsUiEvent::Save(updated));
+            }
+            ClickTarget::ResetShortcut => {
+                self.draft_mods = [true, false, false, true];
+                let updated = self.build_updated_settings();
+                self.feedback_msg = "Reset push-to-talk chord to Ctrl + Win.".into();
+                (self.on_event)(SettingsUiEvent::Save(updated));
+            }
+            ClickTarget::ToggleFollowDefaultMic => {
+                self.draft_follow_default_mic = !self.draft_follow_default_mic;
+                let updated = self.build_updated_settings();
+                self.feedback_msg = if updated.microphone.is_none() {
+                    "Following Windows default microphone.".into()
+                } else {
+                    "Using pinned microphone.".into()
+                };
+                (self.on_event)(SettingsUiEvent::Save(updated));
+            }
+            ClickTarget::SelectMic(idx) => {
+                if let Some(name) = self.mic_names.get(idx).cloned() {
+                    self.draft_follow_default_mic = false;
+                    self.draft_mic = Some(name.clone());
+                    let updated = self.build_updated_settings();
+                    self.feedback_msg = format!("Pinned microphone: {name}");
+                    (self.on_event)(SettingsUiEvent::Save(updated));
+                }
+            }
+            ClickTarget::RefreshMics => {
+                self.mic_names = list_input_devices();
+                self.feedback_msg = format!("Found {} active input device(s).", self.mic_names.len());
+            }
+            ClickTarget::OpenSoundSettings => unsafe {
+                let open = to_wide("open");
+                let uri = to_wide("ms-settings:sound");
+                ShellExecuteW(self.hwnd, pcwstr(&open), pcwstr(&uri), None, None, SW_SHOW);
+            },
+            ClickTarget::SelectModel(variant) => {
+                self.draft_model = variant;
+            }
+            ClickTarget::SaveModel => {
+                let updated = self.build_updated_settings();
+                self.feedback_msg = format!("Applied Peel {} & hotwords.", updated.model_variant.label());
+                (self.on_event)(SettingsUiEvent::Save(updated));
+            }
+            ClickTarget::HistoryRow(entry_idx) => {
+                self.selected_history = Some(entry_idx);
+                unsafe { self.update_transcript_box() };
+            }
+            ClickTarget::CopyTranscript => {
+                if let Some(idx) = self.selected_history
+                    && let Some(entry) = self.history.get(idx)
+                    && !entry.transcript.is_empty()
+                {
+                    self.feedback_msg = "Transcript copied to clipboard.".into();
+                    (self.on_event)(SettingsUiEvent::CopyHistory(entry.transcript.clone()));
+                }
+            }
+            ClickTarget::DeleteTranscript => {
+                if let Some(idx) = self.selected_history
+                    && let Some(entry) = self.history.get(idx)
+                {
+                    let id = entry.id;
+                    self.feedback_msg = "Deleted history entry.".into();
+                    (self.on_event)(SettingsUiEvent::DeleteHistory(id));
+                }
+            }
+            ClickTarget::ClearHistory => {
+                self.feedback_msg = "Cleared all history entries.".into();
+                (self.on_event)(SettingsUiEvent::ClearHistory);
+            }
+            ClickTarget::OpenDataFolder => unsafe {
+                let dir = app_data_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let open = to_wide("open");
+                let path_w = to_wide(&dir.to_string_lossy());
+                ShellExecuteW(self.hwnd, pcwstr(&open), pcwstr(&path_w), None, None, SW_SHOW);
+            },
+        }
+        unsafe {
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+}
+
+fn mods_to_bools(mods: &[String]) -> [bool; 4] {
+    let has = |k: &str| mods.iter().any(|m| m.eq_ignore_ascii_case(k));
+    [has("Ctrl"), has("Alt"), has("Shift"), has("Win")]
+}
+
+unsafe fn create_dark_edit(
+    parent: HWND,
+    hinst: HINSTANCE,
+    font: HFONT,
+    id: i32,
+    multiline: bool,
+    readonly: bool,
+) -> HWND {
+    unsafe {
+        let cls = to_wide("EDIT");
+        let mut style = (WS_CHILD | WS_TABSTOP).0;
+        if multiline {
+            style |= (ES_MULTILINE | ES_AUTOVSCROLL) as u32 | WS_VSCROLL.0;
+        } else {
+            style |= ES_AUTOHSCROLL as u32;
+        }
+        if readonly {
+            style |= ES_READONLY as u32;
+        }
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            pcwstr(&cls),
+            None,
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(style),
+            0,
+            0,
+            10,
+            10,
+            parent,
+            HMENU(id as *mut _),
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        hwnd
+    }
+}
+
+unsafe fn set_edit_text(hwnd: HWND, text: &str) {
+    unsafe {
+        let w = to_wide(text);
+        let _ = SetWindowTextW(hwnd, pcwstr(&w));
+    }
+}
+
+unsafe fn get_edit_text(hwnd: HWND) -> String {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+}
+
+unsafe fn layout_native_edits(st: &mut WindowState) {
+    unsafe {
+        let mut cr = RECT::default();
+        let _ = GetClientRect(st.hwnd, &mut cr);
+        let cw = (cr.right - cr.left).max(600);
+        let ch = (cr.bottom - cr.top).max(400);
+        let s = st.dpi;
+        let px = |v: f32| (v * s).round() as i32;
+
+        let rail_w = px(242.0);
+        let content_x = rail_w + px(28.0);
+        let content_w = (cw - rail_w - px(56.0)).max(px(320.0));
+        let card_top = px(106.0);
+
+        // Hide all edits first
+        for e in [st.edit_doubletap, st.edit_hotwords, st.edit_search, st.edit_transcript] {
+            let _ = ShowWindow(e, SW_HIDE);
+        }
+
+        match st.page {
+            NavPage::General => {
+                let x = content_x + px(480.0);
+                let y = card_top + px(258.0);
+                let _ = MoveWindow(st.edit_doubletap, x, y, px(84.0), px(28.0), true);
+                let _ = ShowWindow(st.edit_doubletap, SW_SHOW);
+            }
+            NavPage::Model => {
+                let x = content_x + px(24.0);
+                let y = card_top + px(242.0);
+                let w = (content_w - px(48.0)).max(px(200.0));
+                let _ = MoveWindow(st.edit_hotwords, x, y, w, px(84.0), true);
+                let _ = ShowWindow(st.edit_hotwords, SW_SHOW);
+            }
+            NavPage::History => {
+                let search_w = (content_w - px(140.0)).max(px(180.0));
+                let _ = MoveWindow(st.edit_search, content_x + px(12.0), card_top + px(8.0), search_w - px(24.0), px(24.0), true);
+                let _ = ShowWindow(st.edit_search, SW_SHOW);
+
+                let split_y = card_top + px(54.0);
+                let split_h = (ch - split_y - px(44.0)).max(px(200.0));
+                let left_w = ((content_w as f32) * 0.44).round() as i32;
+                let right_x = content_x + left_w + px(16.0);
+                let right_w = (content_w - left_w - px(16.0)).max(px(200.0));
+                let text_h = (split_h - px(190.0)).max(px(90.0));
+                let _ = MoveWindow(
+                    st.edit_transcript,
+                    right_x + px(22.0),
+                    split_y + px(70.0),
+                    right_w - px(44.0),
+                    text_h,
+                    true,
+                );
+                let _ = ShowWindow(st.edit_transcript, SW_SHOW);
+            }
+            _ => {}
+        }
+    }
+}
+
+unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
+    unsafe {
+        let mut cr = RECT::default();
+        let _ = GetClientRect(st.hwnd, &mut cr);
+        let w = (cr.right - cr.left).max(1);
+        let h = (cr.bottom - cr.top).max(1);
+
+        let mem_dc = CreateCompatibleDC(hdc);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+        let Ok(hbmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(mem_dc);
+            return;
+        };
+        let old_bmp = SelectObject(mem_dc, hbmp);
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+
+        // Obsidian Canvas (#0E0E11)
+        let canvas_px = pack_rgb(0x0E, 0x0E, 0x11);
+        pixels.fill(canvas_px);
+        st.hit_boxes.clear();
+
+        let s = st.dpi;
+        let px = |v: f32| (v * s).round() as i32;
+        let rail_w = px(242.0);
+
+        // Left Navigation Rail (#101014) + right 1px border (#26262E)
+        fill_rect(pixels, w, h, 0, 0, rail_w, h, (0x10, 0x10, 0x14));
+        fill_rect(pixels, w, h, rail_w - 1, 0, 1, h, (0x24, 0x24, 0x2B));
+
+        // Brand Logo Box (34x34 rounded #20202A with 5 warm-ember waveform bars)
+        let logo_x = px(20.0);
+        let logo_y = px(26.0);
+        let logo_sz = px(34.0);
+        draw_round_card(
+            pixels,
+            w,
+            h,
+            logo_x,
+            logo_y,
+            logo_sz,
+            logo_sz,
+            9.0 * s,
+            (0x20, 0x20, 0x2A),
+            (0x36, 0x36, 0x42),
+        );
+        let bar_specs: [(f32, f32, f32, (u8, u8, u8)); 5] = [
+            (9.0, 14.5, 5.0, (0xFF, 0x6B, 0x3D)),
+            (12.9, 12.0, 10.0, (0xFF, 0x6B, 0x3D)),
+            (16.8, 9.5, 15.0, (0xFF, 0x85, 0x4F)),
+            (20.7, 13.0, 8.0, (0xFF, 0x6B, 0x3D)),
+            (24.6, 15.0, 4.0, (0xFF, 0x6B, 0x3D)),
+        ];
+        for (bx, by, bh, col) in bar_specs {
+            fill_rect(
+                pixels,
+                w,
+                h,
+                logo_x + px(bx),
+                logo_y + px(by),
+                px(2.4).max(2),
+                px(bh),
+                col,
+            );
+        }
+
+        let mut text_ops: Vec<TextOp> = Vec::new();
+        text_ops.push(TextOp::new(
+            RECT {
+                left: logo_x + logo_sz + px(12.0),
+                top: logo_y - px(2.0),
+                right: rail_w - px(10.0),
+                bottom: logo_y + px(20.0),
+            },
+            "FlowLocal",
+            "Segoe UI",
+            px(16.0),
+            FW_SEMIBOLD.0 as i32,
+            rgb(0xF2, 0xF0, 0xEC),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        ));
+        text_ops.push(TextOp::new(
+            RECT {
+                left: logo_x + logo_sz + px(12.0),
+                top: logo_y + px(18.0),
+                right: rail_w - px(10.0),
+                bottom: logo_y + px(34.0),
+            },
+            "Your voice. Your workspace.",
+            "Segoe UI",
+            px(11.5),
+            FW_NORMAL.0 as i32,
+            rgb(0xA8, 0xA4, 0x9C),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        ));
+
+        // Nav items
+        let mut nav_y = px(88.0);
+        for (page, title, _, glyph) in NAV_ITEMS {
+            let item_rect = RECT {
+                left: px(12.0),
+                top: nav_y,
+                right: rail_w - px(12.0),
+                bottom: nav_y + px(38.0),
+            };
+            let selected = st.page == page;
+            let hovered = st.hover == Some(ClickTarget::Nav(page));
+            if selected {
+                draw_round_card(
+                    pixels,
+                    w,
+                    h,
+                    item_rect.left,
+                    item_rect.top,
+                    item_rect.right - item_rect.left,
+                    item_rect.bottom - item_rect.top,
+                    8.0 * s,
+                    (0x23, 0x23, 0x2B),
+                    (0x23, 0x23, 0x2B),
+                );
+                // Warm ember active indicator pill on left edge
+                fill_rect(
+                    pixels,
+                    w,
+                    h,
+                    item_rect.left,
+                    item_rect.top + px(10.0),
+                    px(3.0).max(3),
+                    px(18.0),
+                    (0xFF, 0x6B, 0x3D),
+                );
+            } else if hovered {
+                draw_round_card(
+                    pixels,
+                    w,
+                    h,
+                    item_rect.left,
+                    item_rect.top,
+                    item_rect.right - item_rect.left,
+                    item_rect.bottom - item_rect.top,
+                    8.0 * s,
+                    (0x1A, 0x1A, 0x21),
+                    (0x1A, 0x1A, 0x21),
+                );
+            }
+
+            let fg = if selected || hovered {
+                rgb(0xF2, 0xF0, 0xEC)
+            } else {
+                rgb(0xA8, 0xA4, 0x9C)
+            };
+            text_ops.push(TextOp::new(
+                RECT {
+                    left: item_rect.left + px(12.0),
+                    top: item_rect.top,
+                    right: item_rect.left + px(36.0),
+                    bottom: item_rect.bottom,
+                },
+                glyph,
+                "Segoe Fluent Icons",
+                px(14.0),
+                FW_NORMAL.0 as i32,
+                if selected { rgb(0xFF, 0x85, 0x4F) } else { fg },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            ));
+            text_ops.push(TextOp::new(
+                RECT {
+                    left: item_rect.left + px(40.0),
+                    top: item_rect.top,
+                    right: item_rect.right - px(8.0),
+                    bottom: item_rect.bottom,
+                },
+                title,
+                "Segoe UI",
+                px(13.5),
+                FW_MEDIUM.0 as i32,
+                fg,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            ));
+            st.hit_boxes.push(HitBox {
+                rect: item_rect,
+                target: ClickTarget::Nav(page),
+            });
+            nav_y += px(42.0);
+        }
+
+        // Bottom nav version
+        text_ops.push(TextOp::new(
+            RECT {
+                left: px(24.0),
+                top: h - px(34.0),
+                right: rail_w - px(16.0),
+                bottom: h - px(14.0),
+            },
+            "v2.0.0 · Rust + Peel",
+            "Segoe UI",
+            px(12.0),
+            FW_NORMAL.0 as i32,
+            rgb(0x70, 0x6C, 0x66),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        ));
+
+        // Page Header
+        let (_, page_title, page_sub, _) = NAV_ITEMS
+            .iter()
+            .find(|(p, _, _, _)| *p == st.page)
+            .copied()
+            .unwrap_or(NAV_ITEMS[0]);
+        let content_x = rail_w + px(28.0);
+        let content_w = (w - rail_w - px(56.0)).max(px(320.0));
+
+        text_ops.push(TextOp::new(
+            RECT {
+                left: content_x,
+                top: px(24.0),
+                right: content_x + content_w,
+                bottom: px(60.0),
+            },
+            page_title,
+            "Segoe UI",
+            px(26.0),
+            FW_SEMIBOLD.0 as i32,
+            rgb(0xF4, 0xF1, 0xEB),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        ));
+        text_ops.push(TextOp::new(
+            RECT {
+                left: content_x,
+                top: px(62.0),
+                right: content_x + content_w,
+                bottom: px(84.0),
+            },
+            page_sub,
+            "Segoe UI",
+            px(13.0),
+            FW_NORMAL.0 as i32,
+            rgb(0xBE, 0xB9, 0xB0),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        ));
+
+        let card_top = px(106.0);
+        match st.page {
+            NavPage::General => {
+                let card_h = px(370.0);
+                draw_round_card(
+                    pixels, w, h, content_x, card_top, content_w, card_h, 10.0 * s,
+                    (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
+                );
+                let inner_x = content_x + px(24.0);
+                let inner_w = content_w - px(48.0);
+
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(22.0), right: inner_x + inner_w, bottom: card_top + px(46.0) },
+                    "Speak anywhere. Keep your words here.",
+                    "Segoe UI", px(17.0), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
+                ));
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(50.0), right: inner_x + inner_w, bottom: card_top + px(92.0) },
+                    "Focus a text field in any app, hold your shortcut, and speak. Release to insert the result. Everything runs locally on your CPU with Peel Listen 1.",
+                    "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_WORDBREAK,
+                ));
+
+                // Shortcut Hero Box (#252329)
+                let hero_y = card_top + px(102.0);
+                draw_round_card(
+                    pixels, w, h, inner_x, hero_y, inner_w, px(92.0), 8.0 * s,
+                    (0x25, 0x23, 0x29), (0x3A, 0x36, 0x42),
+                );
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x + px(16.0), top: hero_y + px(12.0), right: inner_x + inner_w - px(16.0), bottom: hero_y + px(28.0) },
+                    "YOUR RECORDING SHORTCUT",
+                    "Segoe UI", px(11.0), FW_SEMIBOLD.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_SINGLELINE,
+                ));
+                let chord = st.settings.shortcut_modifiers.join(" + ");
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x + px(16.0), top: hero_y + px(30.0), right: inner_x + inner_w - px(16.0), bottom: hero_y + px(62.0) },
+                    &chord,
+                    "Segoe UI", px(24.0), FW_SEMIBOLD.0 as i32, rgb(0xFF, 0xB1, 0x8C), DT_LEFT | DT_SINGLELINE,
+                ));
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x + px(16.0), top: hero_y + px(64.0), right: inner_x + inner_w - px(16.0), bottom: hero_y + px(84.0) },
+                    "Hold to talk · release to insert · Escape to cancel",
+                    "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_SINGLELINE,
+                ));
+
+                // Hands-free section
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(214.0), right: inner_x + inner_w, bottom: card_top + px(238.0) },
+                    "Hands-free recording",
+                    "Segoe UI", px(16.0), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
+                ));
+                draw_checkbox(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    inner_x, card_top + px(260.0),
+                    "Hands-free double-tap recording",
+                    st.draft_hands_free,
+                    st.hover == Some(ClickTarget::ToggleHandsFree),
+                    ClickTarget::ToggleHandsFree,
+                );
+                text_ops.push(TextOp::new(
+                    RECT { left: content_x + px(300.0), top: card_top + px(258.0), right: content_x + px(474.0), bottom: card_top + px(286.0) },
+                    "Double-tap window (ms):",
+                    "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                ));
+                // Dark border around edit_doubletap
+                draw_round_card(
+                    pixels, w, h,
+                    content_x + px(478.0), card_top + px(256.0), px(88.0), px(32.0), 6.0 * s,
+                    (0x23, 0x23, 0x29), (0x3D, 0x3D, 0x48),
+                );
+
+                // Save button + status
+                let btn_r = RECT {
+                    left: inner_x,
+                    top: card_top + px(308.0),
+                    right: inner_x + px(130.0),
+                    bottom: card_top + px(344.0),
+                };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    btn_r, "Save general", true,
+                    st.hover == Some(ClickTarget::SaveGeneral),
+                    ClickTarget::SaveGeneral,
+                );
+                text_ops.push(TextOp::new(
+                    RECT { left: btn_r.right + px(16.0), top: btn_r.top, right: inner_x + inner_w, bottom: btn_r.bottom },
+                    &st.feedback_msg,
+                    "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                ));
+            }
+            NavPage::Shortcuts => {
+                let card_h = px(230.0);
+                draw_round_card(
+                    pixels, w, h, content_x, card_top, content_w, card_h, 10.0 * s,
+                    (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
+                );
+                let inner_x = content_x + px(24.0);
+                let inner_w = content_w - px(48.0);
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(22.0), right: inner_x + inner_w, bottom: card_top + px(46.0) },
+                    "Push-to-talk chord",
+                    "Segoe UI", px(17.0), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
+                ));
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(50.0), right: inner_x + inner_w, bottom: card_top + px(88.0) },
+                    "Hold every checked modifier together to dictate. Left and right variants are equivalent. Escape cancels while recording.",
+                    "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_WORDBREAK,
+                ));
+
+                let mod_labels = ["Ctrl", "Alt", "Shift", "Win"];
+                for (i, label) in mod_labels.iter().enumerate() {
+                    draw_checkbox(
+                        pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                        inner_x + px(i as f32 * 104.0), card_top + px(104.0),
+                        label,
+                        st.draft_mods[i],
+                        st.hover == Some(ClickTarget::ToggleModifier(i)),
+                        ClickTarget::ToggleModifier(i),
+                    );
+                }
+
+                let apply_r = RECT {
+                    left: inner_x,
+                    top: card_top + px(152.0),
+                    right: inner_x + px(138.0),
+                    bottom: card_top + px(188.0),
+                };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    apply_r, "Apply shortcut", true,
+                    st.hover == Some(ClickTarget::ApplyShortcut),
+                    ClickTarget::ApplyShortcut,
+                );
+                let reset_r = RECT {
+                    left: apply_r.right + px(10.0),
+                    top: apply_r.top,
+                    right: apply_r.right + px(164.0),
+                    bottom: apply_r.bottom,
+                };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    reset_r, "Reset to Ctrl + Win", false,
+                    st.hover == Some(ClickTarget::ResetShortcut),
+                    ClickTarget::ResetShortcut,
+                );
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(198.0), right: inner_x + inner_w, bottom: card_top + px(218.0) },
+                    &st.feedback_msg,
+                    "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_SINGLELINE,
+                ));
+            }
+            NavPage::Microphone => {
+                let list_h = (st.mic_names.len().clamp(1, 6) as i32) * px(40.0);
+                let card_h = px(200.0) + list_h;
+                draw_round_card(
+                    pixels, w, h, content_x, card_top, content_w, card_h, 10.0 * s,
+                    (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
+                );
+                let inner_x = content_x + px(24.0);
+                let inner_w = content_w - px(48.0);
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(22.0), right: inner_x + inner_w, bottom: card_top + px(46.0) },
+                    "Recording input",
+                    "Segoe UI", px(17.0), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
+                ));
+                draw_checkbox(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    inner_x, card_top + px(60.0),
+                    "Follow the Windows default input device",
+                    st.draft_follow_default_mic,
+                    st.hover == Some(ClickTarget::ToggleFollowDefaultMic),
+                    ClickTarget::ToggleFollowDefaultMic,
+                );
+
+                let mut row_y = card_top + px(98.0);
+                if st.mic_names.is_empty() {
+                    text_ops.push(TextOp::new(
+                        RECT { left: inner_x, top: row_y, right: inner_x + inner_w, bottom: row_y + px(30.0) },
+                        "No active recording devices found.",
+                        "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    ));
+                    row_y += px(40.0);
+                } else {
+                    for (idx, name) in st.mic_names.iter().take(6).enumerate() {
+                        let r = RECT {
+                            left: inner_x,
+                            top: row_y,
+                            right: inner_x + inner_w,
+                            bottom: row_y + px(34.0),
+                        };
+                        let selected = !st.draft_follow_default_mic && st.draft_mic.as_deref() == Some(name.as_str());
+                        let hovered = st.hover == Some(ClickTarget::SelectMic(idx));
+                        draw_round_card(
+                            pixels, w, h, r.left, r.top, r.right - r.left, r.bottom - r.top, 7.0 * s,
+                            if selected { (0x29, 0x22, 0x24) } else if hovered { (0x24, 0x24, 0x2C) } else { (0x20, 0x20, 0x26) },
+                            if selected { (0xFF, 0x6B, 0x3D) } else { (0x32, 0x32, 0x3B) },
+                        );
+                        text_ops.push(TextOp::new(
+                            RECT { left: r.left + px(14.0), top: r.top, right: r.right - px(14.0), bottom: r.bottom },
+                            name,
+                            "Segoe UI", px(13.0), FW_NORMAL.0 as i32,
+                            if selected { rgb(0xFF, 0xB1, 0x8C) } else { rgb(0xF2, 0xF0, 0xEC) },
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        ));
+                        st.hit_boxes.push(HitBox { rect: r, target: ClickTarget::SelectMic(idx) });
+                        row_y += px(40.0);
+                    }
+                }
+
+                let ref_r = RECT { left: inner_x, top: row_y + px(10.0), right: inner_x + px(140.0), bottom: row_y + px(46.0) };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    ref_r, "Refresh devices", false,
+                    st.hover == Some(ClickTarget::RefreshMics),
+                    ClickTarget::RefreshMics,
+                );
+                let snd_r = RECT { left: ref_r.right + px(10.0), top: ref_r.top, right: ref_r.right + px(220.0), bottom: ref_r.bottom };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    snd_r, "Open Windows sound settings", false,
+                    st.hover == Some(ClickTarget::OpenSoundSettings),
+                    ClickTarget::OpenSoundSettings,
+                );
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: ref_r.bottom + px(12.0), right: inner_x + inner_w, bottom: ref_r.bottom + px(32.0) },
+                    &st.feedback_msg,
+                    "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_SINGLELINE,
+                ));
+            }
+            NavPage::Model => {
+                let card_h = px(415.0);
+                draw_round_card(
+                    pixels, w, h, content_x, card_top, content_w, card_h, 10.0 * s,
+                    (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
+                );
+                let inner_x = content_x + px(24.0);
+                let inner_w = content_w - px(48.0);
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(22.0), right: inner_x + inner_w, bottom: card_top + px(46.0) },
+                    "Peel Listen 1 (local CPU Zipformer)",
+                    "Segoe UI", px(17.0), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
+                ));
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(48.0), right: inner_x + inner_w, bottom: card_top + px(70.0) },
+                    "Raw model output only — no LLM rewrite or deterministic text rules.",
+                    "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_SINGLELINE,
+                ));
+
+                let half_w = (inner_w - px(14.0)) / 2;
+                let opts = [
+                    (ModelVariant::Int8_71Mb, "71 MB (INT8) — Recommended", "6.49% WER · ~0.19s per 10s on CPU", inner_x),
+                    (ModelVariant::Int4_46Mb, "46 MB (INT4) — Smaller", "6.83% WER · ~0.22s per 10s on CPU", inner_x + half_w + px(14.0)),
+                ];
+                for (variant, title, desc, ox) in opts {
+                    let r = RECT {
+                        left: ox,
+                        top: card_top + px(84.0),
+                        right: ox + half_w,
+                        bottom: card_top + px(154.0),
+                    };
+                    let selected = st.draft_model == variant;
+                    let hovered = st.hover == Some(ClickTarget::SelectModel(variant));
+                    draw_round_card(
+                        pixels, w, h, r.left, r.top, r.right - r.left, r.bottom - r.top, 8.0 * s,
+                        if selected { (0x29, 0x22, 0x24) } else if hovered { (0x24, 0x24, 0x2C) } else { (0x20, 0x20, 0x26) },
+                        if selected { (0xFF, 0x6B, 0x3D) } else { (0x34, 0x34, 0x3D) },
+                    );
+                    text_ops.push(TextOp::new(
+                        RECT { left: r.left + px(14.0), top: r.top + px(14.0), right: r.right - px(12.0), bottom: r.top + px(36.0) },
+                        title,
+                        "Segoe UI", px(13.5), FW_SEMIBOLD.0 as i32,
+                        if selected { rgb(0xFF, 0xB1, 0x8C) } else { rgb(0xF4, 0xF1, 0xEB) },
+                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    ));
+                    text_ops.push(TextOp::new(
+                        RECT { left: r.left + px(14.0), top: r.top + px(38.0), right: r.right - px(12.0), bottom: r.bottom - px(10.0) },
+                        desc,
+                        "Segoe UI", px(12.0), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C),
+                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    ));
+                    st.hit_boxes.push(HitBox { rect: r, target: ClickTarget::SelectModel(variant) });
+                }
+
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(182.0), right: inner_x + inner_w, bottom: card_top + px(206.0) },
+                    "Boosted hotwords",
+                    "Segoe UI", px(15.5), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
+                ));
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(208.0), right: inner_x + inner_w, bottom: card_top + px(230.0) },
+                    "Names and technical terms passed to beam search (comma or newline separated).",
+                    "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_SINGLELINE,
+                ));
+                draw_round_card(
+                    pixels, w, h, inner_x - px(2.0), card_top + px(240.0), inner_w + px(4.0), px(88.0), 6.0 * s,
+                    (0x23, 0x23, 0x29), (0x3D, 0x3D, 0x48),
+                );
+
+                let save_r = RECT {
+                    left: inner_x,
+                    top: card_top + px(346.0),
+                    right: inner_x + px(140.0),
+                    bottom: card_top + px(382.0),
+                };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    save_r, "Save & apply", true,
+                    st.hover == Some(ClickTarget::SaveModel),
+                    ClickTarget::SaveModel,
+                );
+                text_ops.push(TextOp::new(
+                    RECT { left: save_r.right + px(16.0), top: save_r.top, right: inner_x + inner_w, bottom: save_r.bottom },
+                    &st.feedback_msg,
+                    "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                ));
+            }
+            NavPage::History => {
+                // Search bar + Clear button
+                let search_w = (content_w - px(140.0)).max(px(180.0));
+                draw_round_card(
+                    pixels, w, h, content_x, card_top, search_w, px(38.0), 7.0 * s,
+                    (0x23, 0x23, 0x29), (0x38, 0x38, 0x44),
+                );
+                let clear_r = RECT {
+                    left: content_x + search_w + px(12.0),
+                    top: card_top,
+                    right: content_x + content_w,
+                    bottom: card_top + px(38.0),
+                };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    clear_r, "Clear history", false,
+                    st.hover == Some(ClickTarget::ClearHistory),
+                    ClickTarget::ClearHistory,
+                );
+
+                let split_y = card_top + px(54.0);
+                let split_h = (h - split_y - px(44.0)).max(px(200.0));
+                let left_w = ((content_w as f32) * 0.44).round() as i32;
+                let right_x = content_x + left_w + px(16.0);
+                let right_w = (content_w - left_w - px(16.0)).max(px(200.0));
+
+                // Left list card
+                draw_round_card(
+                    pixels, w, h, content_x, split_y, left_w, split_h, 10.0 * s,
+                    (0x14, 0x14, 0x19), (0x30, 0x30, 0x3A),
+                );
+                if st.filtered_indices.is_empty() {
+                    text_ops.push(TextOp::new(
+                        RECT { left: content_x + px(18.0), top: split_y + px(30.0), right: content_x + left_w - px(18.0), bottom: split_y + split_h - px(30.0) },
+                        "No transcripts yet.\nHold your shortcut and speak to see dictations here.",
+                        "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_CENTER | DT_WORDBREAK,
+                    ));
+                } else {
+                    let row_h = px(62.0);
+                    let visible = ((split_h - px(16.0)) / row_h).max(1) as usize;
+                    let start = (st.history_scroll as usize).min(st.filtered_indices.len().saturating_sub(1));
+                    for (slot, &entry_idx) in st.filtered_indices.iter().skip(start).take(visible).enumerate() {
+                        let entry = &st.history[entry_idx];
+                        let ry = split_y + px(8.0) + (slot as i32) * row_h;
+                        let r = RECT {
+                            left: content_x + px(8.0),
+                            top: ry,
+                            right: content_x + left_w - px(8.0),
+                            bottom: ry + row_h - px(6.0),
+                        };
+                        let selected = st.selected_history == Some(entry_idx);
+                        let hovered = st.hover == Some(ClickTarget::HistoryRow(entry_idx));
+                        if selected || hovered {
+                            draw_round_card(
+                                pixels, w, h, r.left, r.top, r.right - r.left, r.bottom - r.top, 7.0 * s,
+                                if selected { (0x29, 0x22, 0x24) } else { (0x1D, 0x1D, 0x24) },
+                                if selected { (0xFF, 0x6B, 0x3D) } else { (0x2A, 0x2A, 0x34) },
+                            );
+                        }
+                        let summary = if entry.transcript.is_empty() {
+                            entry.error.as_deref().unwrap_or("(empty)")
+                        } else {
+                            entry.transcript.as_str()
+                        };
+                        let details = format!(
+                            "{:.1}s · {} ms · {} · {}",
+                            entry.audio_ms as f64 / 1000.0,
+                            entry.infer_ms,
+                            entry.target_app,
+                            entry.method
+                        );
+                        text_ops.push(TextOp::new(
+                            RECT { left: r.left + px(12.0), top: r.top + px(8.0), right: r.right - px(10.0), bottom: r.top + px(30.0) },
+                            summary,
+                            "Segoe UI", px(13.5), FW_MEDIUM.0 as i32, rgb(0xF4, 0xF1, 0xEB),
+                            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        ));
+                        text_ops.push(TextOp::new(
+                            RECT { left: r.left + px(12.0), top: r.top + px(32.0), right: r.right - px(10.0), bottom: r.bottom - px(4.0) },
+                            &details,
+                            "Segoe UI", px(11.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C),
+                            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        ));
+                        st.hit_boxes.push(HitBox { rect: r, target: ClickTarget::HistoryRow(entry_idx) });
+                    }
+                }
+
+                // Right transcript detail card
+                draw_round_card(
+                    pixels, w, h, right_x, split_y, right_w, split_h, 10.0 * s,
+                    (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
+                );
+                text_ops.push(TextOp::new(
+                    RECT { left: right_x + px(20.0), top: split_y + px(16.0), right: right_x + right_w - px(20.0), bottom: split_y + px(40.0) },
+                    "Transcript",
+                    "Segoe UI", px(16.5), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
+                ));
+                text_ops.push(TextOp::new(
+                    RECT { left: right_x + px(20.0), top: split_y + px(42.0), right: right_x + right_w - px(20.0), bottom: split_y + px(62.0) },
+                    "Review, copy, or remove a saved dictation.",
+                    "Segoe UI", px(12.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_SINGLELINE,
+                ));
+
+                let text_h = (split_h - px(190.0)).max(px(90.0));
+                draw_round_card(
+                    pixels, w, h,
+                    right_x + px(20.0), split_y + px(68.0), right_w - px(40.0), text_h + px(4.0), 7.0 * s,
+                    (0x23, 0x23, 0x29), (0x38, 0x38, 0x44),
+                );
+
+                let act_y = split_y + px(84.0) + text_h;
+                let copy_r = RECT { left: right_x + px(20.0), top: act_y, right: right_x + px(158.0), bottom: act_y + px(36.0) };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    copy_r, "Copy transcript", true,
+                    st.hover == Some(ClickTarget::CopyTranscript),
+                    ClickTarget::CopyTranscript,
+                );
+                let del_r = RECT { left: copy_r.right + px(10.0), top: act_y, right: copy_r.right + px(132.0), bottom: act_y + px(36.0) };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    del_r, "Delete entry", false,
+                    st.hover == Some(ClickTarget::DeleteTranscript),
+                    ClickTarget::DeleteTranscript,
+                );
+
+                if let Some(sel) = st.selected_history.and_then(|i| st.history.get(i)) {
+                    let meta = format!(
+                        "App: {}  ·  Audio: {:.1}s  ·  Inference: {} ms  ·  Method: {}  ·  Entry #{} (ts {})",
+                        sel.target_app,
+                        sel.audio_ms as f64 / 1000.0,
+                        sel.infer_ms,
+                        sel.method,
+                        sel.id,
+                        sel.created_unix
+                    );
+                    text_ops.push(TextOp::new(
+                        RECT { left: right_x + px(20.0), top: copy_r.bottom + px(12.0), right: right_x + right_w - px(20.0), bottom: split_y + split_h - px(10.0) },
+                        &meta,
+                        "Segoe UI", px(11.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C),
+                        DT_LEFT | DT_WORDBREAK,
+                    ));
+                }
+
+                text_ops.push(TextOp::new(
+                    RECT { left: content_x, top: split_y + split_h + px(10.0), right: content_x + content_w, bottom: h - px(8.0) },
+                    &st.feedback_msg,
+                    "Segoe UI", px(12.0), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_SINGLELINE,
+                ));
+            }
+            NavPage::Status => {
+                let card_h = px(340.0);
+                draw_round_card(
+                    pixels, w, h, content_x, card_top, content_w, card_h, 10.0 * s,
+                    (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
+                );
+                let inner_x = content_x + px(24.0);
+                let inner_w = content_w - px(48.0);
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(22.0), right: inner_x + inner_w, bottom: card_top + px(46.0) },
+                    "Local runtime & storage",
+                    "Segoe UI", px(17.0), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
+                ));
+
+                let avg_infer = if st.history.is_empty() {
+                    "—".to_string()
+                } else {
+                    let sum: i64 = st.history.iter().map(|e| e.infer_ms).sum();
+                    format!("{} ms avg ({} recent)", sum / st.history.len() as i64, st.history.len())
+                };
+                let rows = [
+                    ("Status", st.status_line.clone()),
+                    ("ASR Engine", format!("Peel Listen 1 · {} · {} CPU threads", st.settings.model_variant.label(), st.settings.threads)),
+                    ("Models folder", models_dir().to_string_lossy().to_string()),
+                    ("History database", app_data_dir().join("history.db").to_string_lossy().to_string()),
+                    ("Latency", avg_infer),
+                    ("Post-processing", "Raw model output (no deterministic rules)".to_string()),
+                ];
+                let mut ry = card_top + px(62.0);
+                for (k, v) in rows {
+                    text_ops.push(TextOp::new(
+                        RECT { left: inner_x, top: ry, right: inner_x + px(160.0), bottom: ry + px(28.0) },
+                        k,
+                        "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    ));
+                    text_ops.push(TextOp::new(
+                        RECT { left: inner_x + px(166.0), top: ry, right: inner_x + inner_w, bottom: ry + px(28.0) },
+                        &v,
+                        "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xF2, 0xF0, 0xEC), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    ));
+                    ry += px(34.0);
+                }
+
+                let open_r = RECT {
+                    left: inner_x,
+                    top: ry + px(14.0),
+                    right: inner_x + px(152.0),
+                    bottom: ry + px(50.0),
+                };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    open_r, "Open data folder", false,
+                    st.hover == Some(ClickTarget::OpenDataFolder),
+                    ClickTarget::OpenDataFolder,
+                );
+            }
+        }
+
+        // Render all GDI text onto backbuffer
+        SetBkMode(mem_dc, TRANSPARENT);
+        for op in text_ops {
+            let face_w = to_wide(op.face);
+            let font = CreateFontW(
+                -op.size,
+                0,
+                0,
+                0,
+                op.weight,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                CLEARTYPE_QUALITY.0 as u32,
+                0,
+                pcwstr(&face_w),
+            );
+            let old = SelectObject(mem_dc, font);
+            SetTextColor(mem_dc, op.color);
+            let mut wide: Vec<u16> = op.text.encode_utf16().collect();
+            let mut rect = op.rect;
+            DrawTextW(mem_dc, &mut wide, &mut rect, op.flags | DT_NOPREFIX);
+            SelectObject(mem_dc, old);
+            let _ = DeleteObject(font);
+        }
+
+        let _ = StretchDIBits(
+            hdc,
+            0,
+            0,
+            w,
+            h,
+            0,
+            0,
+            w,
+            h,
+            Some(bits),
+            &bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+
+        SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(hbmp);
+        let _ = DeleteDC(mem_dc);
+    }
+}
+
+struct TextOp {
+    rect: RECT,
+    text: String,
+    face: &'static str,
+    size: i32,
+    weight: i32,
+    color: COLORREF,
+    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+}
+
+impl TextOp {
+    fn new(
+        rect: RECT,
+        text: &str,
+        face: &'static str,
+        size: i32,
+        weight: i32,
+        color: COLORREF,
+        flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+    ) -> Self {
+        Self {
+            rect,
+            text: text.to_string(),
+            face,
+            size,
+            weight,
+            color,
+            flags,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_button(
+    pixels: &mut [u32],
+    w: i32,
+    h: i32,
+    text_ops: &mut Vec<TextOp>,
+    hit_boxes: &mut Vec<HitBox>,
+    s: f32,
+    rect: RECT,
+    label: &str,
+    accent: bool,
+    hovered: bool,
+    target: ClickTarget,
+) {
+    let bw = rect.right - rect.left;
+    let bh = rect.bottom - rect.top;
+    if accent {
+        let top_col = if hovered { (0xFF, 0x8E, 0x5A) } else { (0xFF, 0x7C, 0x48) };
+        let bot_col = if hovered { (0xFF, 0x6B, 0x3D) } else { (0xFF, 0x5D, 0x33) };
+        draw_gradient_round_rect(pixels, w, h, rect.left, rect.top, bw, bh, 7.0 * s, top_col, bot_col);
+    } else {
+        draw_round_card(
+            pixels, w, h, rect.left, rect.top, bw, bh, 7.0 * s,
+            if hovered { (0x2B, 0x2B, 0x34) } else { (0x23, 0x23, 0x29) },
+            if hovered { (0x4A, 0x4A, 0x58) } else { (0x36, 0x36, 0x42) },
+        );
+    }
+    text_ops.push(TextOp::new(
+        rect,
+        label,
+        "Segoe UI",
+        (13.0 * s).round() as i32,
+        if accent { FW_SEMIBOLD.0 as i32 } else { FW_MEDIUM.0 as i32 },
+        if accent { rgb(0x23, 0x11, 0x08) } else { rgb(0xF2, 0xF0, 0xEC) },
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    ));
+    hit_boxes.push(HitBox { rect, target });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_checkbox(
+    pixels: &mut [u32],
+    w: i32,
+    h: i32,
+    text_ops: &mut Vec<TextOp>,
+    hit_boxes: &mut Vec<HitBox>,
+    s: f32,
+    x: i32,
+    y: i32,
+    label: &str,
+    checked: bool,
+    hovered: bool,
+    target: ClickTarget,
+) {
+    let box_sz = (18.0 * s).round() as i32;
+    let fill = if checked {
+        (0xFF, 0x6B, 0x3D)
+    } else if hovered {
+        (0x2C, 0x2C, 0x36)
+    } else {
+        (0x23, 0x23, 0x29)
+    };
+    let border = if checked { (0xFF, 0x85, 0x4F) } else { (0x44, 0x44, 0x52) };
+    draw_round_card(pixels, w, h, x, y + (2.0 * s) as i32, box_sz, box_sz, 4.0 * s, fill, border);
+    if checked {
+        text_ops.push(TextOp::new(
+            RECT { left: x, top: y + (1.0 * s) as i32, right: x + box_sz, bottom: y + box_sz + (3.0 * s) as i32 },
+            "\u{E73E}",
+            "Segoe Fluent Icons",
+            (11.0 * s).round() as i32,
+            FW_SEMIBOLD.0 as i32,
+            rgb(0x23, 0x11, 0x08),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        ));
+    }
+    let label_w = ((label.len() as f32) * 7.6 * s).round() as i32 + (14.0 * s) as i32;
+    let full = RECT {
+        left: x,
+        top: y,
+        right: x + box_sz + (10.0 * s) as i32 + label_w,
+        bottom: y + box_sz + (6.0 * s) as i32,
+    };
+    text_ops.push(TextOp::new(
+        RECT { left: x + box_sz + (10.0 * s) as i32, top: full.top, right: full.right, bottom: full.bottom },
+        label,
+        "Segoe UI",
+        (13.0 * s).round() as i32,
+        FW_NORMAL.0 as i32,
+        rgb(0xF2, 0xF0, 0xEC),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    ));
+    hit_boxes.push(HitBox { rect: full, target });
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
+}
+
+fn pack_rgb(r: u8, g: u8, b: u8) -> u32 {
+    (0xFFu32 << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
+fn fill_rect(pixels: &mut [u32], w: i32, h: i32, rx: i32, ry: i32, rw: i32, rh: i32, col: (u8, u8, u8)) {
+    let p = pack_rgb(col.0, col.1, col.2);
+    for y in ry.max(0)..(ry + rh).min(h) {
+        for x in rx.max(0)..(rx + rw).min(w) {
+            pixels[(y * w + x) as usize] = p;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_round_card(
+    pixels: &mut [u32],
+    w: i32,
+    h: i32,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    radius: f32,
+    fill: (u8, u8, u8),
+    border: (u8, u8, u8),
+) {
+    let r = radius.min(rw as f32 * 0.5).min(rh as f32 * 0.5);
+    let cx = rx as f32 + rw as f32 * 0.5;
+    let cy = ry as f32 + rh as f32 * 0.5;
+    let hx = (rw as f32 * 0.5 - r).max(0.0);
+    let hy = (rh as f32 * 0.5 - r).max(0.0);
+
+    let y0 = ry.max(0);
+    let y1 = (ry + rh).min(h);
+    let x0 = rx.max(0);
+    let x1 = (rx + rw).min(w);
+
+    let fill_px = pack_rgb(fill.0, fill.1, fill.2);
+    let border_px = pack_rgb(border.0, border.1, border.2);
+
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let qx = (x as f32 + 0.5 - cx).abs() - hx;
+            let qy = (y as f32 + 0.5 - cy).abs() - hy;
+            let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+            if d <= 0.0 {
+                pixels[(y * w + x) as usize] = if d > -1.1 { border_px } else { fill_px };
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_gradient_round_rect(
+    pixels: &mut [u32],
+    w: i32,
+    h: i32,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    radius: f32,
+    top_col: (u8, u8, u8),
+    bot_col: (u8, u8, u8),
+) {
+    let r = radius.min(rw as f32 * 0.5).min(rh as f32 * 0.5);
+    let cx = rx as f32 + rw as f32 * 0.5;
+    let cy = ry as f32 + rh as f32 * 0.5;
+    let hx = (rw as f32 * 0.5 - r).max(0.0);
+    let hy = (rh as f32 * 0.5 - r).max(0.0);
+    let denom = (rh - 1).max(1) as f32;
+
+    for y in ry.max(0)..(ry + rh).min(h) {
+        let t = ((y - ry) as f32 / denom).clamp(0.0, 1.0);
+        let cr = (top_col.0 as f32 + (bot_col.0 as f32 - top_col.0 as f32) * t) as u8;
+        let cg = (top_col.1 as f32 + (bot_col.1 as f32 - top_col.1 as f32) * t) as u8;
+        let cb = (top_col.2 as f32 + (bot_col.2 as f32 - top_col.2 as f32) * t) as u8;
+        let px_col = pack_rgb(cr, cg, cb);
+        for x in rx.max(0)..(rx + rw).min(w) {
+            let qx = (x as f32 + 0.5 - cx).abs() - hx;
+            let qy = (y as f32 + 0.5 - cy).abs() - hy;
+            let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+            if d <= 0.0 {
+                pixels[(y * w + x) as usize] = px_col;
+            }
+        }
+    }
+}
+
+fn find_hit(boxes: &[HitBox], x: i32, y: i32) -> Option<ClickTarget> {
+    boxes
+        .iter()
+        .rev()
+        .find(|b| x >= b.rect.left && x <= b.rect.right && y >= b.rect.top && y <= b.rect.bottom)
+        .map(|b| b.target)
+}
+
+unsafe extern "system" fn main_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if !ptr.is_null() {
+                    paint_main_window(&mut *ptr, hdc);
+                }
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    layout_native_edits(st);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                LRESULT(0)
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+                if !ptr.is_null() {
+                    let st = &*ptr;
+                    let hdc = HDC(wparam.0 as *mut _);
+                    SetTextColor(hdc, rgb(0xF2, 0xF0, 0xEC));
+                    SetBkColor(hdc, rgb(0x23, 0x23, 0x29));
+                    return LRESULT(st.edit_brush.0 as isize);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_COMMAND => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let id = (wparam.0 & 0xFFFF) as i32;
+                    let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                    if id == ID_EDIT_SEARCH && code == EN_CHANGE {
+                        st.rebuild_history_filter();
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let hit = find_hit(&st.hit_boxes, x, y);
+                    if hit.is_some() {
+                        if let Ok(c) = LoadCursorW(None, IDC_HAND) {
+                            SetCursor(c);
+                        }
+                    } else if let Ok(c) = LoadCursorW(None, IDC_ARROW) {
+                        SetCursor(c);
+                    }
+                    if hit != st.hover {
+                        st.hover = hit;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    if let Some(target) = find_hit(&st.hit_boxes, x, y) {
+                        st.handle_click(target);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    if st.page == NavPage::History && !st.filtered_indices.is_empty() {
+                        let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                        let step = if delta < 0 { 1 } else { -1 };
+                        let max_scroll = st.filtered_indices.len().saturating_sub(1) as i32;
+                        st.history_scroll = (st.history_scroll + step).clamp(0, max_scroll);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}

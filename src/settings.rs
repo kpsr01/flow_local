@@ -35,6 +35,113 @@ impl ModelVariant {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CleanupModel {
+    #[default]
+    #[serde(rename = "sotto-350m")]
+    Sotto350m,
+    #[serde(rename = "s1-mini")]
+    S1Mini,
+    #[serde(rename = "off")]
+    Off,
+}
+
+impl CleanupModel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sotto350m => "Sotto LFM2.5-350M",
+            Self::S1Mini => "S1-mini by Superwhisper",
+            Self::Off => "Off (Raw Peel)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Sotto350m => "Sotto 350M",
+            Self::S1Mini => "S1-mini",
+            Self::Off => "Raw",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CleanupStyling {
+    Casual,
+    SemiCasual,
+    #[default]
+    SemiFormal,
+    Formal,
+}
+
+impl CleanupStyling {
+    pub fn as_control_value(self) -> &'static str {
+        match self {
+            Self::Casual => "casual",
+            Self::SemiCasual => "semi-casual",
+            Self::SemiFormal => "semi-formal",
+            Self::Formal => "formal",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Casual => "Casual",
+            Self::SemiCasual => "Semi-casual",
+            Self::SemiFormal => "Semi-formal",
+            Self::Formal => "Formal",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CleanupStructure {
+    #[default]
+    Prose,
+    Lists,
+}
+
+impl CleanupStructure {
+    pub fn as_control_value(self) -> &'static str {
+        match self {
+            Self::Prose => "prose",
+            Self::Lists => "lists",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prose => "Prose",
+            Self::Lists => "Lists",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CleanupContext {
+    #[default]
+    General,
+    Email,
+}
+
+impl CleanupContext {
+    pub fn as_control_value(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Email => "email",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Email => "Email",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -42,6 +149,10 @@ pub struct AppSettings {
     pub hands_free_enabled: bool,
     pub double_tap_interval_ms: u64,
     pub model_variant: ModelVariant,
+    pub cleanup_model: CleanupModel,
+    pub cleanup_styling: CleanupStyling,
+    pub cleanup_structure: CleanupStructure,
+    pub cleanup_context: CleanupContext,
     pub threads: i32,
     pub hotwords: Vec<String>,
     pub microphone: Option<String>,
@@ -56,6 +167,10 @@ impl Default for AppSettings {
             hands_free_enabled: true,
             double_tap_interval_ms: 400,
             model_variant: ModelVariant::Int8_71Mb,
+            cleanup_model: CleanupModel::Sotto350m,
+            cleanup_styling: CleanupStyling::SemiFormal,
+            cleanup_structure: CleanupStructure::Prose,
+            cleanup_context: CleanupContext::General,
             threads: default_threads(),
             hotwords: Vec::new(),
             microphone: None,
@@ -125,6 +240,20 @@ pub fn models_dir() -> PathBuf {
         }
     }
     app_data_dir().join("Models").join("peel-listen-1")
+}
+
+pub fn cleanup_models_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("FLOWLOCAL_CLEANUP_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    app_data_dir().join("Models").join("cleanup")
+}
+
+pub fn llama_runtime_dir() -> PathBuf {
+    app_data_dir().join("Runtime").join("llama-cpp")
 }
 
 pub fn settings_path() -> PathBuf {

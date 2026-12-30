@@ -150,7 +150,7 @@ where
     Ok(())
 }
 
-fn download_file<F>(url: &str, dest: &Path, mut on_progress: F) -> Result<(), String>
+pub(crate) fn download_file<F>(url: &str, dest: &Path, mut on_progress: F) -> Result<(), String>
 where
     F: FnMut(u64, Option<u64>),
 {

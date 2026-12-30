@@ -1,4 +1,4 @@
-use crate::settings::{AppSettings, ModelVariant};
+use crate::settings::{AppSettings, CleanupModel, ModelVariant};
 use crate::ui::{pcwstr, to_wide};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -20,7 +20,10 @@ pub const CMD_COPY_LAST: u32 = 1002;
 pub const CMD_TOGGLE_HANDS_FREE: u32 = 1003;
 pub const CMD_MODEL_71MB: u32 = 1004;
 pub const CMD_MODEL_46MB: u32 = 1005;
-pub const CMD_QUIT: u32 = 1006;
+pub const CMD_CLEANUP_SOTTO: u32 = 1006;
+pub const CMD_CLEANUP_S1_MINI: u32 = 1007;
+pub const CMD_CLEANUP_OFF: u32 = 1008;
+pub const CMD_QUIT: u32 = 1009;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -104,6 +107,32 @@ impl TrayIcon {
             };
             let m46_lbl = to_wide("Model: Peel 46 MB (INT4)");
             let _ = AppendMenuW(menu, MF_STRING | m46_flag, CMD_MODEL_46MB as usize, pcwstr(&m46_lbl));
+
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+
+            let cs_flag = if settings.cleanup_model == CleanupModel::Sotto350m {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let cs_lbl = to_wide("Cleanup: Sotto LFM2.5-350M");
+            let _ = AppendMenuW(menu, MF_STRING | cs_flag, CMD_CLEANUP_SOTTO as usize, pcwstr(&cs_lbl));
+
+            let c1_flag = if settings.cleanup_model == CleanupModel::S1Mini {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let c1_lbl = to_wide("Cleanup: \"S1-mini\" by Superwhisper");
+            let _ = AppendMenuW(menu, MF_STRING | c1_flag, CMD_CLEANUP_S1_MINI as usize, pcwstr(&c1_lbl));
+
+            let co_flag = if settings.cleanup_model == CleanupModel::Off {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let co_lbl = to_wide("Cleanup: Off (Raw Peel)");
+            let _ = AppendMenuW(menu, MF_STRING | co_flag, CMD_CLEANUP_OFF as usize, pcwstr(&co_lbl));
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let quit_lbl = to_wide("Quit FlowLocal");

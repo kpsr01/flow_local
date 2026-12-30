@@ -1,8 +1,8 @@
 [package]
 name = "flowlocal"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
-description = "Fast local push-to-talk Windows dictation powered by Peel Listen 1"
+description = "Fast local push-to-talk Windows dictation powered by Peel Listen 1 and CPU speech cleanup SLMs"
 license = "MIT"
 
 [[bin]]
@@ -16,6 +16,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sherpa-onnx = "2.0.4"
 ureq = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -24,6 +25,7 @@ windows = { version = "0.58", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Threading",

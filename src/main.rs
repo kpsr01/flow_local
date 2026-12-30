@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod cleanup;
 mod history;
 mod hotkey;
 mod insert;
@@ -11,12 +12,14 @@ mod target;
 mod ui;
 
 use crate::audio::AudioRecorder;
+use crate::cleanup::{CleanupEngine, CleanupOptions};
 use crate::history::HistoryStore;
 use crate::hotkey::{GlobalHotkey, HotkeyEvent};
 use crate::insert::{copy_to_clipboard, insert_text};
 use crate::model::PeelEngine;
 use crate::settings::{
-    AppSettings, ModelVariant, app_data_dir, load_settings, models_dir, save_settings,
+    AppSettings, CleanupContext, CleanupModel, CleanupStructure, CleanupStyling, ModelVariant,
+    app_data_dir, cleanup_models_dir, llama_runtime_dir, load_settings, models_dir, save_settings,
     settings_path,
 };
 use crate::state::{DictationState, RecordingMode, RecordingStateMachine, ShortcutAction};
@@ -24,8 +27,8 @@ use crate::target::ActiveTarget;
 use crate::ui::overlay::{OverlayAction, OverlaySnapshot, OverlayWindow};
 use crate::ui::settings_window::{SettingsUiEvent, SettingsWindow};
 use crate::ui::tray::{
-    CMD_COPY_LAST, CMD_MODEL_46MB, CMD_MODEL_71MB, CMD_OPEN_SETTINGS, CMD_QUIT,
-    CMD_TOGGLE_HANDS_FREE, TrayIcon, WM_TRAY_ICON,
+    CMD_CLEANUP_OFF, CMD_CLEANUP_S1_MINI, CMD_CLEANUP_SOTTO, CMD_COPY_LAST, CMD_MODEL_46MB,
+    CMD_MODEL_71MB, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_HANDS_FREE, TrayIcon, WM_TRAY_ICON,
 };
 use crate::ui::{pcwstr, to_wide};
 use std::cell::RefCell;
@@ -53,11 +56,16 @@ const TIMER_UI_TICK: usize = 1;
 const HOST_CLASS: &str = "FlowLocalMessageHost";
 
 enum WorkerCmd {
-    LoadModel { variant: ModelVariant, threads: i32 },
+    LoadEngines {
+        variant: ModelVariant,
+        cleanup_model: CleanupModel,
+        threads: i32,
+    },
     Transcribe {
         samples: Vec<f32>,
         audio_ms: u64,
         hotwords: Vec<String>,
+        cleanup_opts: CleanupOptions,
         target: Option<ActiveTarget>,
     },
     Shutdown,
@@ -67,7 +75,7 @@ enum AppEvent {
     Hotkey(HotkeyEvent),
     Overlay(OverlayAction),
     ModelStatus(String),
-    ModelReady(ModelVariant),
+    ModelReady(ModelVariant, CleanupModel),
     ModelError(String),
     TranscriptionComplete {
         transcript: String,
@@ -108,14 +116,17 @@ thread_local! {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if let Some(pos) = args.iter().position(|a| a == "--bench") {
+    if let Some(pos) = args.iter().position(|a| a == "--bench" || a == "--bench-cleanup") {
         unsafe {
             let _ = windows::Win32::System::Console::AttachConsole(
                 windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
             );
         }
-        let Some(wav_path) = args.get(pos + 1) else {
-            eprintln!("Usage: flowlocal --bench <path.wav> [--46mb|--71mb] [--words \"a,b\"]");
+        let is_cleanup_only = args[pos] == "--bench-cleanup";
+        let Some(input_arg) = args.get(pos + 1) else {
+            eprintln!(
+                "Usage:\n  flowlocal --bench <path.wav> [--46mb|--71mb] [--cleanup sotto|s1-mini|off] [--styling ...] [--structure ...] [--context ...] [--words \"a,b\"]\n  flowlocal --bench-cleanup <text> [--cleanup sotto|s1-mini] [--styling ...] [--structure ...] [--context ...]"
+            );
             std::process::exit(2);
         };
         let variant = if args.iter().any(|a| a == "--46mb") {
@@ -123,6 +134,8 @@ fn main() {
         } else {
             ModelVariant::Int8_71Mb
         };
+        let cleanup_model = parse_cleanup_arg(&args);
+        let cleanup_opts = parse_cleanup_opts(&args);
         let words = args
             .iter()
             .position(|a| a == "--words")
@@ -134,7 +147,13 @@ fn main() {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        if let Err(err) = run_bench(PathBuf::from(wav_path), variant, words) {
+
+        let res = if is_cleanup_only {
+            run_bench_cleanup(input_arg, cleanup_model, cleanup_opts)
+        } else {
+            run_bench(PathBuf::from(input_arg), variant, cleanup_model, cleanup_opts, words)
+        };
+        if let Err(err) = res {
             eprintln!("Benchmark failed: {err}");
             std::process::exit(1);
         }
@@ -144,31 +163,161 @@ fn main() {
     run_app();
 }
 
-fn run_bench(wav_path: PathBuf, variant: ModelVariant, words: Vec<String>) -> Result<(), String> {
+fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
+
+fn parse_cleanup_arg(args: &[String]) -> CleanupModel {
+    match arg_value(args, "--cleanup")
+        .unwrap_or("sotto")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "off" | "raw" | "none" => CleanupModel::Off,
+        "s1" | "s1-mini" | "s1mini" => CleanupModel::S1Mini,
+        _ => CleanupModel::Sotto350m,
+    }
+}
+
+fn parse_cleanup_opts(args: &[String]) -> CleanupOptions {
+    let styling = match arg_value(args, "--styling")
+        .unwrap_or("semi-formal")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "casual" => CleanupStyling::Casual,
+        "semi-casual" => CleanupStyling::SemiCasual,
+        "formal" => CleanupStyling::Formal,
+        _ => CleanupStyling::SemiFormal,
+    };
+    let structure = match arg_value(args, "--structure")
+        .unwrap_or("prose")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "lists" | "list" => CleanupStructure::Lists,
+        _ => CleanupStructure::Prose,
+    };
+    let context = match arg_value(args, "--context")
+        .unwrap_or("general")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "email" => CleanupContext::Email,
+        _ => CleanupContext::General,
+    };
+    CleanupOptions {
+        styling,
+        structure,
+        context,
+    }
+}
+
+fn run_bench_cleanup(
+    raw_text: &str,
+    cleanup_model: CleanupModel,
+    opts: CleanupOptions,
+) -> Result<(), String> {
+    let threads = AppSettings::default().threads;
     let t0 = Instant::now();
-    let engine = PeelEngine::load_or_download(&models_dir(), variant, 3, |status| {
-        println!("[model] {status}");
-    })?;
+    let cleanup = CleanupEngine::start_or_download(
+        &llama_runtime_dir(),
+        &cleanup_models_dir(),
+        cleanup_model,
+        threads,
+        |status| println!("[cleanup] {status}"),
+    )?;
     let load_ms = t0.elapsed().as_millis();
+
+    let Some(engine) = cleanup else {
+        println!("cleanup   : Off");
+        println!("output    : {raw_text}");
+        return Ok(());
+    };
+
+    // Run twice to measure both cold (prefill) and warm (cached system prompt) latency
+    let t1 = Instant::now();
+    let first = engine.clean(raw_text, opts)?;
+    let cold_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let t2 = Instant::now();
+    let second = engine.clean(raw_text, opts)?;
+    let warm_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+    println!("cleanup   : {}", cleanup_model.label());
+    println!("threads   : {threads}");
+    println!("load_ms   : {load_ms}");
+    println!("cold_ms   : {cold_ms:.1}");
+    println!("warm_ms   : {warm_ms:.1}");
+    println!("input     : {raw_text}");
+    println!("output    : {first}");
+    if first != second {
+        println!("output_2  : {second}");
+    }
+    Ok(())
+}
+
+fn run_bench(
+    wav_path: PathBuf,
+    variant: ModelVariant,
+    cleanup_model: CleanupModel,
+    cleanup_opts: CleanupOptions,
+    words: Vec<String>,
+) -> Result<(), String> {
+    let threads = AppSettings::default().threads;
+    let t0 = Instant::now();
+    let engine = PeelEngine::load_or_download(&models_dir(), variant, threads, |status| {
+        println!("[asr] {status}");
+    })?;
+    let asr_load_ms = t0.elapsed().as_millis();
+
+    let t_cl0 = Instant::now();
+    let cleanup = CleanupEngine::start_or_download(
+        &llama_runtime_dir(),
+        &cleanup_models_dir(),
+        cleanup_model,
+        threads,
+        |status| println!("[cleanup] {status}"),
+    )?;
+    let cleanup_load_ms = t_cl0.elapsed().as_millis();
 
     let samples = audio::read_wav_mono_16k(&wav_path)?;
     let audio_secs = samples.len() as f64 / model::SAMPLE_RATE as f64;
 
     let t1 = Instant::now();
-    let text = engine.transcribe(&samples, &words);
-    let infer_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    let rtfx = if infer_ms > 0.0 {
-        audio_secs / (infer_ms / 1000.0)
+    let raw_text = engine.transcribe(&samples, &words);
+    let asr_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let (final_text, cleanup_ms) = if let Some(cl) = cleanup.as_ref() {
+        let t2 = Instant::now();
+        let cleaned = cl.clean(&raw_text, cleanup_opts)?;
+        (cleaned, t2.elapsed().as_secs_f64() * 1000.0)
+    } else {
+        (raw_text.clone(), 0.0)
+    };
+
+    let total_ms = asr_ms + cleanup_ms;
+    let rtfx = if total_ms > 0.0 {
+        audio_secs / (total_ms / 1000.0)
     } else {
         0.0
     };
 
-    println!("variant   : {}", variant.label());
-    println!("load_ms   : {load_ms}");
+    println!("asr       : Peel {}", variant.label());
+    println!("cleanup   : {}", cleanup_model.label());
+    println!("threads   : {threads}");
+    println!("asr_load  : {asr_load_ms} ms");
+    println!("cl_load   : {cleanup_load_ms} ms");
     println!("audio_sec : {audio_secs:.2}");
-    println!("infer_ms  : {infer_ms:.1}");
+    println!("asr_ms    : {asr_ms:.1}");
+    println!("cleanup_ms: {cleanup_ms:.1}");
+    println!("total_ms  : {total_ms:.1}");
     println!("speed     : {rtfx:.1}x real-time");
-    println!("transcript: {text}");
+    println!("raw       : {raw_text}");
+    println!("final     : {final_text}");
     Ok(())
 }
 
@@ -211,7 +360,11 @@ fn run_app() {
     let (worker_tx, worker_rx) = mpsc::channel::<WorkerCmd>();
     spawn_asr_worker(worker_rx, event_tx.clone(), wake_hwnd);
 
-    let initial_status = format!("FlowLocal — Loading Peel {}…", settings.model_variant.label());
+    let initial_status = format!(
+        "FlowLocal — Loading Peel {} + {}…",
+        settings.model_variant.label(),
+        settings.cleanup_model.short_label()
+    );
     let tray = match TrayIcon::add(host_hwnd, &initial_status) {
         Ok(t) => t,
         Err(_) => return,
@@ -235,8 +388,9 @@ fn run_app() {
 
     let history = HistoryStore::open(&app_data_dir().join("history.db")).ok();
 
-    let _ = worker_tx.send(WorkerCmd::LoadModel {
+    let _ = worker_tx.send(WorkerCmd::LoadEngines {
         variant: settings.model_variant,
+        cleanup_model: settings.cleanup_model,
         threads: settings.threads,
     });
 
@@ -287,39 +441,73 @@ fn spawn_asr_worker(rx: Receiver<WorkerCmd>, tx: Sender<AppEvent>, wake_hwnd: is
         .name("flowlocal-asr".into())
         .spawn(move || {
             let mut engine: Option<PeelEngine> = None;
-            let root = models_dir();
+            let mut cleanup: Option<CleanupEngine> = None;
+            let asr_root = models_dir();
+            let cl_models_root = cleanup_models_dir();
+            let cl_runtime_root = llama_runtime_dir();
 
             while let Ok(cmd) = rx.recv() {
                 match cmd {
-                    WorkerCmd::LoadModel { variant, threads } => {
-                        let already = engine
+                    WorkerCmd::LoadEngines {
+                        variant,
+                        cleanup_model,
+                        threads,
+                    } => {
+                        let asr_ready = engine
                             .as_ref()
                             .is_some_and(|e| e.variant() == variant && e.threads() == threads);
-                        if already {
-                            let _ = tx.send(AppEvent::ModelReady(variant));
-                            wake_ui(wake_hwnd);
-                            continue;
-                        }
-                        let tx_status = tx.clone();
-                        match PeelEngine::load_or_download(&root, variant, threads, |msg| {
-                            let _ = tx_status.send(AppEvent::ModelStatus(msg.to_string()));
-                            wake_ui(wake_hwnd);
-                        }) {
-                            Ok(loaded) => {
-                                engine = Some(loaded);
-                                let _ = tx.send(AppEvent::ModelReady(variant));
-                            }
-                            Err(err) => {
-                                engine = None;
-                                let _ = tx.send(AppEvent::ModelError(err));
+                        if !asr_ready {
+                            let tx_status = tx.clone();
+                            match PeelEngine::load_or_download(&asr_root, variant, threads, |msg| {
+                                let _ = tx_status.send(AppEvent::ModelStatus(msg.to_string()));
+                                wake_ui(wake_hwnd);
+                            }) {
+                                Ok(loaded) => engine = Some(loaded),
+                                Err(err) => {
+                                    engine = None;
+                                    let _ = tx.send(AppEvent::ModelError(err));
+                                    wake_ui(wake_hwnd);
+                                    continue;
+                                }
                             }
                         }
+
+                        let cleanup_ready = match (cleanup.as_ref(), cleanup_model) {
+                            (None, CleanupModel::Off) => true,
+                            (Some(cl), m) => cl.model() == m && cl.threads() == threads,
+                            _ => false,
+                        };
+                        if !cleanup_ready {
+                            // Drop old cleanup process first to free RAM immediately
+                            cleanup = None;
+                            let tx_status = tx.clone();
+                            match CleanupEngine::start_or_download(
+                                &cl_runtime_root,
+                                &cl_models_root,
+                                cleanup_model,
+                                threads,
+                                |msg| {
+                                    let _ = tx_status.send(AppEvent::ModelStatus(msg.to_string()));
+                                    wake_ui(wake_hwnd);
+                                },
+                            ) {
+                                Ok(loaded) => cleanup = loaded,
+                                Err(err) => {
+                                    let _ = tx.send(AppEvent::ModelError(err));
+                                    wake_ui(wake_hwnd);
+                                    continue;
+                                }
+                            }
+                        }
+
+                        let _ = tx.send(AppEvent::ModelReady(variant, cleanup_model));
                         wake_ui(wake_hwnd);
                     }
                     WorkerCmd::Transcribe {
                         samples,
                         audio_ms,
                         hotwords,
+                        cleanup_opts,
                         target,
                     } => {
                         let target_app = target
@@ -340,21 +528,37 @@ fn spawn_asr_worker(rx: Receiver<WorkerCmd>, tx: Sender<AppEvent>, wake_hwnd: is
                             continue;
                         };
                         let started = Instant::now();
-                        let transcript = eng.transcribe(&samples, &hotwords);
+                        let raw_transcript = eng.transcribe(&samples, &hotwords);
+                        let mut cleanup_error: Option<String> = None;
+
+                        let final_transcript = if raw_transcript.is_empty() {
+                            String::new()
+                        } else if let Some(cl) = cleanup.as_ref() {
+                            match cl.clean(&raw_transcript, cleanup_opts) {
+                                Ok(cleaned) => cleaned,
+                                Err(err) => {
+                                    cleanup_error = Some(err);
+                                    raw_transcript
+                                }
+                            }
+                        } else {
+                            raw_transcript
+                        };
                         let infer_ms = started.elapsed().as_millis() as u64;
 
-                        let outcome = if transcript.is_empty() {
+                        let outcome = if final_transcript.is_empty() {
                             insert::InsertionOutcome {
                                 inserted: false,
                                 method: "none",
-                                error: Some("No speech detected".into()),
+                                error: cleanup_error
+                                    .or_else(|| Some("No speech detected".into())),
                             }
                         } else {
-                            insert_text(target.as_ref(), &transcript)
+                            insert_text(target.as_ref(), &final_transcript)
                         };
 
                         let _ = tx.send(AppEvent::TranscriptionComplete {
-                            transcript,
+                            transcript: final_transcript,
                             audio_ms,
                             infer_ms,
                             target_app,
@@ -364,7 +568,10 @@ fn spawn_asr_worker(rx: Receiver<WorkerCmd>, tx: Sender<AppEvent>, wake_hwnd: is
                         });
                         wake_ui(wake_hwnd);
                     }
-                    WorkerCmd::Shutdown => break,
+                    WorkerCmd::Shutdown => {
+                        drop(cleanup);
+                        break;
+                    }
                 }
             }
         })
@@ -372,6 +579,23 @@ fn spawn_asr_worker(rx: Receiver<WorkerCmd>, tx: Sender<AppEvent>, wake_hwnd: is
 }
 
 impl AppController {
+    fn format_ready_status(&self, variant: ModelVariant, cleanup_model: CleanupModel) -> String {
+        if cleanup_model == CleanupModel::Off {
+            format!(
+                "FlowLocal — Peel {} · Raw ({})",
+                variant.label(),
+                self.settings.shortcut_label()
+            )
+        } else {
+            format!(
+                "FlowLocal — Peel {} + {} ({})",
+                variant.label(),
+                cleanup_model.short_label(),
+                self.settings.shortcut_label()
+            )
+        }
+    }
+
     fn drain_events(&mut self) {
         let mut pending = Vec::new();
         while let Ok(evt) = self.event_rx.try_recv() {
@@ -394,13 +618,9 @@ impl AppController {
                     .set_state(DictationState::Initializing(msg));
                 self.render_overlay();
             }
-            AppEvent::ModelReady(variant) => {
+            AppEvent::ModelReady(variant, cleanup_model) => {
                 self.model_ready = true;
-                self.status_line = format!(
-                    "FlowLocal — Peel {} ({})",
-                    variant.label(),
-                    self.settings.shortcut_label()
-                );
+                self.status_line = self.format_ready_status(variant, cleanup_model);
                 self.tray.set_tooltip(&self.status_line);
                 self.state_machine.set_state(DictationState::Idle);
                 self.render_overlay();
@@ -412,6 +632,7 @@ impl AppController {
                 self.tray.set_tooltip(&self.status_line);
                 self.state_machine.set_state(DictationState::Error(err));
                 self.render_overlay();
+                self.refresh_settings_window();
             }
             AppEvent::TranscriptionComplete {
                 transcript,
@@ -552,10 +773,16 @@ impl AppController {
         let target = self.active_target.take();
         if let Some(rec) = self.recorder.take() {
             let (samples, audio_ms) = rec.stop();
+            let cleanup_opts = CleanupOptions {
+                styling: self.settings.cleanup_styling,
+                structure: self.settings.cleanup_structure,
+                context: self.settings.cleanup_context,
+            };
             let _ = self.worker_tx.send(WorkerCmd::Transcribe {
                 samples,
                 audio_ms,
                 hotwords: self.settings.hotwords.clone(),
+                cleanup_opts,
                 target,
             });
         } else {
@@ -602,6 +829,21 @@ impl AppController {
                 updated.model_variant = ModelVariant::Int4_46Mb;
                 self.apply_settings(updated);
             }
+            CMD_CLEANUP_SOTTO => {
+                let mut updated = self.settings.clone();
+                updated.cleanup_model = CleanupModel::Sotto350m;
+                self.apply_settings(updated);
+            }
+            CMD_CLEANUP_S1_MINI => {
+                let mut updated = self.settings.clone();
+                updated.cleanup_model = CleanupModel::S1Mini;
+                self.apply_settings(updated);
+            }
+            CMD_CLEANUP_OFF => {
+                let mut updated = self.settings.clone();
+                updated.cleanup_model = CleanupModel::Off;
+                self.apply_settings(updated);
+            }
             CMD_QUIT => unsafe {
                 PostQuitMessage(0);
             },
@@ -610,25 +852,24 @@ impl AppController {
     }
 
     fn apply_settings(&mut self, updated: AppSettings) {
-        let model_changed = updated.model_variant != self.settings.model_variant
+        let engines_changed = updated.model_variant != self.settings.model_variant
+            || updated.cleanup_model != self.settings.cleanup_model
             || updated.threads != self.settings.threads;
         self.settings = updated.normalized();
         let _ = save_settings(&settings_path(), &self.settings);
         self.hotkey
             .update_modifiers(&self.settings.shortcut_modifiers);
 
-        if model_changed {
+        if engines_changed {
             self.model_ready = false;
-            let _ = self.worker_tx.send(WorkerCmd::LoadModel {
+            let _ = self.worker_tx.send(WorkerCmd::LoadEngines {
                 variant: self.settings.model_variant,
+                cleanup_model: self.settings.cleanup_model,
                 threads: self.settings.threads,
             });
         } else if self.model_ready {
-            self.status_line = format!(
-                "FlowLocal — Peel {} ({})",
-                self.settings.model_variant.label(),
-                self.settings.shortcut_label()
-            );
+            self.status_line =
+                self.format_ready_status(self.settings.model_variant, self.settings.cleanup_model);
             self.tray.set_tooltip(&self.status_line);
         }
         self.render_overlay();

@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '2.0.0',
+    [string]$Version = '2.1.0',
     [switch]$PortableOnly,
     [string]$ReleaseDownloadUrl = 'https://github.com/kpsr01/flow_local/releases/download/v{0}/FlowLocal-{0}-win-x64-setup.exe'
 )

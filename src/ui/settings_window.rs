@@ -1,6 +1,10 @@
 use crate::audio::list_input_devices;
+use crate::cleanup::LLAMA_CPP_RELEASE;
 use crate::history::HistoryEntry;
-use crate::settings::{AppSettings, ModelVariant, app_data_dir, models_dir};
+use crate::settings::{
+    AppSettings, CleanupContext, CleanupModel, CleanupStructure, CleanupStyling, ModelVariant,
+    app_data_dir, cleanup_models_dir, models_dir,
+};
 use crate::ui::{pcwstr, to_wide};
 use std::ptr;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -74,7 +78,7 @@ const NAV_ITEMS: [(NavPage, &str, &str, &str); 6] = [
     (
         NavPage::Model,
         "Speech model",
-        "Choose the local Peel Listen 1 model and boosted hotwords.",
+        "Choose Peel Listen 1 ASR, local CPU speech cleanup, and boosted hotwords.",
         "\u{E7F5}",
     ),
     (
@@ -105,6 +109,10 @@ enum ClickTarget {
     RefreshMics,
     OpenSoundSettings,
     SelectModel(ModelVariant),
+    SelectCleanup(CleanupModel),
+    SelectStyling(CleanupStyling),
+    SelectStructure(CleanupStructure),
+    SelectContext(CleanupContext),
     SaveModel,
     HistoryRow(usize),
     CopyTranscript,
@@ -129,6 +137,10 @@ struct WindowState {
     draft_follow_default_mic: bool,
     draft_mic: Option<String>,
     draft_model: ModelVariant,
+    draft_cleanup: CleanupModel,
+    draft_styling: CleanupStyling,
+    draft_structure: CleanupStructure,
+    draft_context: CleanupContext,
     mic_names: Vec<String>,
     history: Vec<HistoryEntry>,
     filtered_indices: Vec<usize>,
@@ -280,6 +292,10 @@ impl SettingsWindow {
                 draft_follow_default_mic: settings.microphone.is_none(),
                 draft_mic: settings.microphone.clone(),
                 draft_model: settings.model_variant,
+                draft_cleanup: settings.cleanup_model,
+                draft_styling: settings.cleanup_styling,
+                draft_structure: settings.cleanup_structure,
+                draft_context: settings.cleanup_context,
                 mic_names: list_input_devices(),
                 history: history.to_vec(),
                 filtered_indices: (0..history.len()).collect(),
@@ -336,6 +352,10 @@ impl WindowState {
         self.draft_follow_default_mic = settings.microphone.is_none();
         self.draft_mic = settings.microphone.clone();
         self.draft_model = settings.model_variant;
+        self.draft_cleanup = settings.cleanup_model;
+        self.draft_styling = settings.cleanup_styling;
+        self.draft_structure = settings.cleanup_structure;
+        self.draft_context = settings.cleanup_context;
         self.history = history.to_vec();
         self.status_line = status.to_string();
         self.rebuild_history_filter();
@@ -420,6 +440,10 @@ impl WindowState {
             hands_free_enabled: self.draft_hands_free,
             double_tap_interval_ms: dt_ms,
             model_variant: self.draft_model,
+            cleanup_model: self.draft_cleanup,
+            cleanup_styling: self.draft_styling,
+            cleanup_structure: self.draft_structure,
+            cleanup_context: self.draft_context,
             threads: self.settings.threads,
             hotwords,
             microphone: if self.draft_follow_default_mic {
@@ -500,9 +524,26 @@ impl WindowState {
             ClickTarget::SelectModel(variant) => {
                 self.draft_model = variant;
             }
+            ClickTarget::SelectCleanup(cleanup) => {
+                self.draft_cleanup = cleanup;
+                unsafe { layout_native_edits(self) };
+            }
+            ClickTarget::SelectStyling(styling) => {
+                self.draft_styling = styling;
+            }
+            ClickTarget::SelectStructure(structure) => {
+                self.draft_structure = structure;
+            }
+            ClickTarget::SelectContext(context) => {
+                self.draft_context = context;
+            }
             ClickTarget::SaveModel => {
                 let updated = self.build_updated_settings();
-                self.feedback_msg = format!("Applied Peel {} & hotwords.", updated.model_variant.label());
+                self.feedback_msg = format!(
+                    "Applied Peel {} + {}.",
+                    updated.model_variant.label(),
+                    updated.cleanup_model.label()
+                );
                 (self.on_event)(SettingsUiEvent::Save(updated));
             }
             ClickTarget::HistoryRow(entry_idx) => {
@@ -636,9 +677,14 @@ unsafe fn layout_native_edits(st: &mut WindowState) {
             }
             NavPage::Model => {
                 let x = content_x + px(24.0);
-                let y = card_top + px(242.0);
+                let hw_y = if st.draft_cleanup == CleanupModel::S1Mini {
+                    card_top + px(344.0)
+                } else {
+                    card_top + px(252.0)
+                };
+                let y = hw_y + px(48.0);
                 let w = (content_w - px(48.0)).max(px(200.0));
-                let _ = MoveWindow(st.edit_hotwords, x, y, w, px(84.0), true);
+                let _ = MoveWindow(st.edit_hotwords, x, y, w, px(68.0), true);
                 let _ = ShowWindow(st.edit_hotwords, SW_SHOW);
             }
             NavPage::History => {
@@ -872,7 +918,7 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 right: rail_w - px(16.0),
                 bottom: h - px(14.0),
             },
-            "v2.0.0 · Rust + Peel",
+            "v2.1.0 · Peel + CPU SLM",
             "Segoe UI",
             px(12.0),
             FW_NORMAL.0 as i32,
@@ -936,7 +982,7 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 ));
                 text_ops.push(TextOp::new(
                     RECT { left: inner_x, top: card_top + px(50.0), right: inner_x + inner_w, bottom: card_top + px(92.0) },
-                    "Focus a text field in any app, hold your shortcut, and speak. Release to insert the result. Everything runs locally on your CPU with Peel Listen 1.",
+                    "Focus a text field in any app, hold your shortcut, and speak. Release to insert the result. Runs 100% locally on your CPU with Peel Listen 1 and neural speech cleanup.",
                     "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_WORDBREAK,
                 ));
 
@@ -1148,35 +1194,38 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 ));
             }
             NavPage::Model => {
-                let card_h = px(415.0);
+                let show_s1_opts = st.draft_cleanup == CleanupModel::S1Mini;
+                let hw_y = if show_s1_opts {
+                    card_top + px(344.0)
+                } else {
+                    card_top + px(252.0)
+                };
+                let card_h = (hw_y - card_top) + px(188.0);
                 draw_round_card(
                     pixels, w, h, content_x, card_top, content_w, card_h, 10.0 * s,
                     (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
                 );
                 let inner_x = content_x + px(24.0);
                 let inner_w = content_w - px(48.0);
+
+                // Stage 1: Peel Listen 1 ASR
                 text_ops.push(TextOp::new(
-                    RECT { left: inner_x, top: card_top + px(22.0), right: inner_x + inner_w, bottom: card_top + px(46.0) },
-                    "Peel Listen 1 (local CPU Zipformer)",
-                    "Segoe UI", px(17.0), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
-                ));
-                text_ops.push(TextOp::new(
-                    RECT { left: inner_x, top: card_top + px(48.0), right: inner_x + inner_w, bottom: card_top + px(70.0) },
-                    "Raw model output only — no LLM rewrite or deterministic text rules.",
-                    "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_SINGLELINE,
+                    RECT { left: inner_x, top: card_top + px(18.0), right: inner_x + inner_w, bottom: card_top + px(40.0) },
+                    "1. Speech recognition · Peel Listen 1 (CPU Zipformer)",
+                    "Segoe UI", px(15.5), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
                 ));
 
-                let half_w = (inner_w - px(14.0)) / 2;
-                let opts = [
-                    (ModelVariant::Int8_71Mb, "71 MB (INT8) — Recommended", "6.49% WER · ~0.19s per 10s on CPU", inner_x),
-                    (ModelVariant::Int4_46Mb, "46 MB (INT4) — Smaller", "6.83% WER · ~0.22s per 10s on CPU", inner_x + half_w + px(14.0)),
+                let half_w = (inner_w - px(12.0)) / 2;
+                let asr_opts = [
+                    (ModelVariant::Int8_71Mb, "71 MB (INT8) — Recommended", "6.49% WER · ~0.18s per 5s on CPU", inner_x),
+                    (ModelVariant::Int4_46Mb, "46 MB (INT4) — Smaller", "6.83% WER · smallest footprint", inner_x + half_w + px(12.0)),
                 ];
-                for (variant, title, desc, ox) in opts {
+                for (variant, title, desc, ox) in asr_opts {
                     let r = RECT {
                         left: ox,
-                        top: card_top + px(84.0),
+                        top: card_top + px(46.0),
                         right: ox + half_w,
-                        bottom: card_top + px(154.0),
+                        bottom: card_top + px(102.0),
                     };
                     let selected = st.draft_model == variant;
                     let hovered = st.hover == Some(ClickTarget::SelectModel(variant));
@@ -1186,41 +1235,176 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                         if selected { (0xFF, 0x6B, 0x3D) } else { (0x34, 0x34, 0x3D) },
                     );
                     text_ops.push(TextOp::new(
-                        RECT { left: r.left + px(14.0), top: r.top + px(14.0), right: r.right - px(12.0), bottom: r.top + px(36.0) },
+                        RECT { left: r.left + px(12.0), top: r.top + px(9.0), right: r.right - px(10.0), bottom: r.top + px(29.0) },
                         title,
-                        "Segoe UI", px(13.5), FW_SEMIBOLD.0 as i32,
+                        "Segoe UI", px(13.0), FW_SEMIBOLD.0 as i32,
                         if selected { rgb(0xFF, 0xB1, 0x8C) } else { rgb(0xF4, 0xF1, 0xEB) },
                         DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
                     ));
                     text_ops.push(TextOp::new(
-                        RECT { left: r.left + px(14.0), top: r.top + px(38.0), right: r.right - px(12.0), bottom: r.bottom - px(10.0) },
+                        RECT { left: r.left + px(12.0), top: r.top + px(31.0), right: r.right - px(10.0), bottom: r.bottom - px(6.0) },
                         desc,
-                        "Segoe UI", px(12.0), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C),
+                        "Segoe UI", px(11.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C),
                         DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
                     ));
                     st.hit_boxes.push(HitBox { rect: r, target: ClickTarget::SelectModel(variant) });
                 }
 
+                // Stage 2: Neural CPU Speech Cleanup
                 text_ops.push(TextOp::new(
-                    RECT { left: inner_x, top: card_top + px(182.0), right: inner_x + inner_w, bottom: card_top + px(206.0) },
-                    "Boosted hotwords",
+                    RECT { left: inner_x, top: card_top + px(118.0), right: inner_x + inner_w, bottom: card_top + px(140.0) },
+                    "2. CPU speech cleanup (llama.cpp SLM)",
                     "Segoe UI", px(15.5), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
                 ));
                 text_ops.push(TextOp::new(
-                    RECT { left: inner_x, top: card_top + px(208.0), right: inner_x + inner_w, bottom: card_top + px(230.0) },
-                    "Names and technical terms passed to beam search (comma or newline separated).",
-                    "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_SINGLELINE,
+                    RECT { left: inner_x, top: card_top + px(141.0), right: inner_x + inner_w, bottom: card_top + px(161.0) },
+                    "Removes fillers, fixes punctuation & self-corrections neurally — no deterministic rules.",
+                    "Segoe UI", px(12.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_SINGLELINE,
+                ));
+
+                let third_w = (inner_w - px(20.0)) / 3;
+                let cleanup_opts = [
+                    (
+                        CleanupModel::Sotto350m,
+                        "Sotto LFM2.5-350M",
+                        "Default · 219 MB · Fastest prose",
+                        inner_x,
+                    ),
+                    (
+                        CleanupModel::S1Mini,
+                        "\"S1-mini\" by Superwhisper",
+                        "462 MB · Corrections, lists, tone",
+                        inner_x + third_w + px(10.0),
+                    ),
+                    (
+                        CleanupModel::Off,
+                        "Off (Raw Peel)",
+                        "0 MB · Lowest latency, ASR only",
+                        inner_x + (third_w + px(10.0)) * 2,
+                    ),
+                ];
+                for (cm, title, desc, ox) in cleanup_opts {
+                    let r = RECT {
+                        left: ox,
+                        top: card_top + px(166.0),
+                        right: ox + third_w,
+                        bottom: card_top + px(230.0),
+                    };
+                    let selected = st.draft_cleanup == cm;
+                    let hovered = st.hover == Some(ClickTarget::SelectCleanup(cm));
+                    draw_round_card(
+                        pixels, w, h, r.left, r.top, r.right - r.left, r.bottom - r.top, 8.0 * s,
+                        if selected { (0x29, 0x22, 0x24) } else if hovered { (0x24, 0x24, 0x2C) } else { (0x20, 0x20, 0x26) },
+                        if selected { (0xFF, 0x6B, 0x3D) } else { (0x34, 0x34, 0x3D) },
+                    );
+                    text_ops.push(TextOp::new(
+                        RECT { left: r.left + px(11.0), top: r.top + px(10.0), right: r.right - px(8.0), bottom: r.top + px(30.0) },
+                        title,
+                        "Segoe UI", px(12.5), FW_SEMIBOLD.0 as i32,
+                        if selected { rgb(0xFF, 0xB1, 0x8C) } else { rgb(0xF4, 0xF1, 0xEB) },
+                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    ));
+                    text_ops.push(TextOp::new(
+                        RECT { left: r.left + px(11.0), top: r.top + px(33.0), right: r.right - px(8.0), bottom: r.bottom - px(8.0) },
+                        desc,
+                        "Segoe UI", px(11.0), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C),
+                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    ));
+                    st.hit_boxes.push(HitBox { rect: r, target: ClickTarget::SelectCleanup(cm) });
+                }
+
+                // S1-mini control axes (Styling, Structure, Context) + required attribution
+                if show_s1_opts {
+                    let row1_y = card_top + px(244.0);
+                    text_ops.push(TextOp::new(
+                        RECT { left: inner_x, top: row1_y, right: inner_x + px(72.0), bottom: row1_y + px(26.0) },
+                        "Styling:",
+                        "Segoe UI", px(12.0), FW_MEDIUM.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    ));
+                    let mut cx = inner_x + px(74.0);
+                    for (st_val, cw) in [
+                        (CleanupStyling::Casual, 70.0),
+                        (CleanupStyling::SemiCasual, 96.0),
+                        (CleanupStyling::SemiFormal, 98.0),
+                        (CleanupStyling::Formal, 70.0),
+                    ] {
+                        let r = RECT { left: cx, top: row1_y, right: cx + px(cw), bottom: row1_y + px(26.0) };
+                        draw_chip(
+                            pixels, w, h, &mut text_ops, &mut st.hit_boxes, s, r,
+                            st_val.label(),
+                            st.draft_styling == st_val,
+                            st.hover == Some(ClickTarget::SelectStyling(st_val)),
+                            ClickTarget::SelectStyling(st_val),
+                        );
+                        cx = r.right + px(8.0);
+                    }
+
+                    let row2_y = card_top + px(278.0);
+                    text_ops.push(TextOp::new(
+                        RECT { left: inner_x, top: row2_y, right: inner_x + px(72.0), bottom: row2_y + px(26.0) },
+                        "Structure:",
+                        "Segoe UI", px(12.0), FW_MEDIUM.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    ));
+                    let mut sx = inner_x + px(74.0);
+                    for st_val in [CleanupStructure::Prose, CleanupStructure::Lists] {
+                        let r = RECT { left: sx, top: row2_y, right: sx + px(68.0), bottom: row2_y + px(26.0) };
+                        draw_chip(
+                            pixels, w, h, &mut text_ops, &mut st.hit_boxes, s, r,
+                            st_val.label(),
+                            st.draft_structure == st_val,
+                            st.hover == Some(ClickTarget::SelectStructure(st_val)),
+                            ClickTarget::SelectStructure(st_val),
+                        );
+                        sx = r.right + px(8.0);
+                    }
+
+                    let ctx_lbl_x = sx + px(22.0);
+                    text_ops.push(TextOp::new(
+                        RECT { left: ctx_lbl_x, top: row2_y, right: ctx_lbl_x + px(62.0), bottom: row2_y + px(26.0) },
+                        "Context:",
+                        "Segoe UI", px(12.0), FW_MEDIUM.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    ));
+                    let mut kx = ctx_lbl_x + px(64.0);
+                    for ct_val in [CleanupContext::General, CleanupContext::Email] {
+                        let r = RECT { left: kx, top: row2_y, right: kx + px(74.0), bottom: row2_y + px(26.0) };
+                        draw_chip(
+                            pixels, w, h, &mut text_ops, &mut st.hit_boxes, s, r,
+                            ct_val.label(),
+                            st.draft_context == ct_val,
+                            st.hover == Some(ClickTarget::SelectContext(ct_val)),
+                            ClickTarget::SelectContext(ct_val),
+                        );
+                        kx = r.right + px(8.0);
+                    }
+
+                    text_ops.push(TextOp::new(
+                        RECT { left: inner_x, top: card_top + px(312.0), right: inner_x + inner_w, bottom: card_top + px(332.0) },
+                        "Model attribution: \"S1-mini\" by \"Superwhisper\" (Apache-2.0)",
+                        "Segoe UI", px(11.0), FW_NORMAL.0 as i32, rgb(0x88, 0x84, 0x7D), DT_LEFT | DT_SINGLELINE,
+                    ));
+                }
+
+                // Hotwords
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: hw_y, right: inner_x + inner_w, bottom: hw_y + px(22.0) },
+                    "Boosted hotwords",
+                    "Segoe UI", px(15.0), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
+                ));
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: hw_y + px(23.0), right: inner_x + inner_w, bottom: hw_y + px(42.0) },
+                    "Names and technical terms passed to Peel beam search (comma or newline separated).",
+                    "Segoe UI", px(12.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_SINGLELINE,
                 ));
                 draw_round_card(
-                    pixels, w, h, inner_x - px(2.0), card_top + px(240.0), inner_w + px(4.0), px(88.0), 6.0 * s,
+                    pixels, w, h, inner_x - px(2.0), hw_y + px(46.0), inner_w + px(4.0), px(72.0), 6.0 * s,
                     (0x23, 0x23, 0x29), (0x3D, 0x3D, 0x48),
                 );
 
                 let save_r = RECT {
                     left: inner_x,
-                    top: card_top + px(346.0),
+                    top: hw_y + px(132.0),
                     right: inner_x + px(140.0),
-                    bottom: card_top + px(382.0),
+                    bottom: hw_y + px(168.0),
                 };
                 draw_button(
                     pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
@@ -1385,7 +1569,7 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 ));
             }
             NavPage::Status => {
-                let card_h = px(340.0);
+                let card_h = px(406.0);
                 draw_round_card(
                     pixels, w, h, content_x, card_top, content_w, card_h, 10.0 * s,
                     (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
@@ -1404,27 +1588,46 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                     let sum: i64 = st.history.iter().map(|e| e.infer_ms).sum();
                     format!("{} ms avg ({} recent)", sum / st.history.len() as i64, st.history.len())
                 };
+                let cleanup_desc = match st.settings.cleanup_model {
+                    CleanupModel::Sotto350m => format!(
+                        "Sotto LFM2.5-350M (Q4_K_M) · llama.cpp {LLAMA_CPP_RELEASE} CPU"
+                    ),
+                    CleanupModel::S1Mini => format!(
+                        "\"S1-mini\" by \"Superwhisper\" (Q4_K_M · {}, {}, {}) · llama.cpp {LLAMA_CPP_RELEASE} CPU",
+                        st.settings.cleanup_styling.as_control_value(),
+                        st.settings.cleanup_structure.as_control_value(),
+                        st.settings.cleanup_context.as_control_value(),
+                    ),
+                    CleanupModel::Off => "Off (Raw Peel output)".to_string(),
+                };
+                let post_desc = if st.settings.cleanup_model == CleanupModel::Off {
+                    "Raw Peel output (no deterministic rules)".to_string()
+                } else {
+                    "Neural SLM only (no deterministic rules)".to_string()
+                };
                 let rows = [
                     ("Status", st.status_line.clone()),
                     ("ASR Engine", format!("Peel Listen 1 · {} · {} CPU threads", st.settings.model_variant.label(), st.settings.threads)),
-                    ("Models folder", models_dir().to_string_lossy().to_string()),
+                    ("Cleanup Engine", cleanup_desc),
+                    ("ASR models", models_dir().to_string_lossy().to_string()),
+                    ("Cleanup models", cleanup_models_dir().to_string_lossy().to_string()),
                     ("History database", app_data_dir().join("history.db").to_string_lossy().to_string()),
                     ("Latency", avg_infer),
-                    ("Post-processing", "Raw model output (no deterministic rules)".to_string()),
+                    ("Post-processing", post_desc),
                 ];
-                let mut ry = card_top + px(62.0);
+                let mut ry = card_top + px(60.0);
                 for (k, v) in rows {
                     text_ops.push(TextOp::new(
-                        RECT { left: inner_x, top: ry, right: inner_x + px(160.0), bottom: ry + px(28.0) },
+                        RECT { left: inner_x, top: ry, right: inner_x + px(160.0), bottom: ry + px(26.0) },
                         k,
                         "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                     ));
                     text_ops.push(TextOp::new(
-                        RECT { left: inner_x + px(166.0), top: ry, right: inner_x + inner_w, bottom: ry + px(28.0) },
+                        RECT { left: inner_x + px(166.0), top: ry, right: inner_x + inner_w, bottom: ry + px(26.0) },
                         &v,
                         "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xF2, 0xF0, 0xEC), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                     ));
-                    ry += px(34.0);
+                    ry += px(32.0);
                 }
 
                 let open_r = RECT {
@@ -1523,6 +1726,56 @@ impl TextOp {
             flags,
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_chip(
+    pixels: &mut [u32],
+    w: i32,
+    h: i32,
+    text_ops: &mut Vec<TextOp>,
+    hit_boxes: &mut Vec<HitBox>,
+    s: f32,
+    rect: RECT,
+    label: &str,
+    selected: bool,
+    hovered: bool,
+    target: ClickTarget,
+) {
+    let bw = rect.right - rect.left;
+    let bh = rect.bottom - rect.top;
+    draw_round_card(
+        pixels,
+        w,
+        h,
+        rect.left,
+        rect.top,
+        bw,
+        bh,
+        6.0 * s,
+        if selected {
+            (0x2D, 0x22, 0x20)
+        } else if hovered {
+            (0x28, 0x28, 0x32)
+        } else {
+            (0x20, 0x20, 0x26)
+        },
+        if selected {
+            (0xFF, 0x6B, 0x3D)
+        } else {
+            (0x36, 0x36, 0x42)
+        },
+    );
+    text_ops.push(TextOp::new(
+        rect,
+        label,
+        "Segoe UI",
+        (11.5 * s).round() as i32,
+        if selected { FW_SEMIBOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
+        if selected { rgb(0xFF, 0xB1, 0x8C) } else { rgb(0xD8, 0xD4, 0xCC) },
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    ));
+    hit_boxes.push(HitBox { rect, target });
 }
 
 #[allow(clippy::too_many_arguments)]

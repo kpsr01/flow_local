@@ -10,10 +10,11 @@ mod settings;
 mod state;
 mod target;
 mod ui;
+mod update;
 
 use crate::audio::AudioRecorder;
 use crate::cleanup::{CleanupEngine, CleanupOptions};
-use crate::history::HistoryStore;
+use crate::history::{HistoryStats, HistoryStore};
 use crate::hotkey::{GlobalHotkey, HotkeyEvent};
 use crate::insert::{copy_to_clipboard, insert_text};
 use crate::model::PeelEngine;
@@ -27,10 +28,12 @@ use crate::target::ActiveTarget;
 use crate::ui::overlay::{OverlayAction, OverlaySnapshot, OverlayWindow};
 use crate::ui::settings_window::{SettingsUiEvent, SettingsWindow};
 use crate::ui::tray::{
-    CMD_CLEANUP_OFF, CMD_CLEANUP_S1_MINI, CMD_CLEANUP_SOTTO, CMD_COPY_LAST, CMD_MODEL_46MB,
-    CMD_MODEL_71MB, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_HANDS_FREE, TrayIcon, WM_TRAY_ICON,
+    CMD_CHECK_UPDATES, CMD_CLEANUP_OFF, CMD_CLEANUP_S1_MINI, CMD_CLEANUP_SOTTO, CMD_COPY_LAST,
+    CMD_MODEL_46MB, CMD_MODEL_71MB, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_HANDS_FREE, TrayIcon,
+    WM_TRAY_ICON,
 };
 use crate::ui::{pcwstr, to_wide};
+use crate::update::{CURRENT_VERSION, RELEASES_PAGE_URL, UpdateCheckOutcome, check_for_updates};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -46,12 +49,13 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
-    KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage,
-    WM_APP, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GetMessageW,
+    HWND_MESSAGE, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
+    TranslateMessage, WM_APP, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 const WM_WAKE: u32 = WM_APP + 10;
+const WM_SHOW_MAIN: u32 = WM_APP + 11;
 const TIMER_UI_TICK: usize = 1;
 const HOST_CLASS: &str = "FlowLocalMessageHost";
 
@@ -79,6 +83,7 @@ enum AppEvent {
     ModelError(String),
     TranscriptionComplete {
         transcript: String,
+        raw_transcript: String,
         audio_ms: u64,
         infer_ms: u64,
         target_app: String,
@@ -86,6 +91,7 @@ enum AppEvent {
         method: &'static str,
         error: Option<String>,
     },
+    UpdateChecked(UpdateCheckOutcome),
     SettingsEvent(SettingsUiEvent),
 }
 
@@ -107,6 +113,9 @@ struct AppController {
     event_tx: Sender<AppEvent>,
     model_ready: bool,
     status_line: String,
+    update_status: String,
+    update_url: String,
+    update_checking: bool,
     tick: u32,
 }
 
@@ -125,7 +134,7 @@ fn main() {
         let is_cleanup_only = args[pos] == "--bench-cleanup";
         let Some(input_arg) = args.get(pos + 1) else {
             eprintln!(
-                "Usage:\n  flowlocal --bench <path.wav> [--46mb|--71mb] [--cleanup sotto|s1-mini|off] [--styling ...] [--structure ...] [--context ...] [--words \"a,b\"]\n  flowlocal --bench-cleanup <text> [--cleanup sotto|s1-mini] [--styling ...] [--structure ...] [--context ...]"
+                "Usage:\n  flowlocal --bench <path.wav> [--46mb|--71mb] [--cleanup s1-mini|sotto|off] [--styling ...] [--structure ...] [--context ...] [--words \"a,b\"]\n  flowlocal --bench-cleanup <text> [--cleanup s1-mini|sotto] [--styling ...] [--structure ...] [--context ...]"
             );
             std::process::exit(2);
         };
@@ -160,7 +169,10 @@ fn main() {
         return;
     }
 
-    run_app();
+    let background_only = args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("--background"));
+    run_app(!background_only);
 }
 
 fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -172,13 +184,13 @@ fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 
 fn parse_cleanup_arg(args: &[String]) -> CleanupModel {
     match arg_value(args, "--cleanup")
-        .unwrap_or("sotto")
+        .unwrap_or("s1-mini")
         .to_ascii_lowercase()
         .as_str()
     {
         "off" | "raw" | "none" => CleanupModel::Off,
-        "s1" | "s1-mini" | "s1mini" => CleanupModel::S1Mini,
-        _ => CleanupModel::Sotto350m,
+        "sotto" | "sotto-350m" => CleanupModel::Sotto350m,
+        _ => CleanupModel::S1Mini,
     }
 }
 
@@ -238,7 +250,6 @@ fn run_bench_cleanup(
         return Ok(());
     };
 
-    // Run twice to measure both cold (prefill) and warm (cached system prompt) latency
     let t1 = Instant::now();
     let first = engine.clean(raw_text, opts)?;
     let cold_ms = t1.elapsed().as_secs_f64() * 1000.0;
@@ -321,12 +332,20 @@ fn run_bench(
     Ok(())
 }
 
-fn run_app() {
+fn run_app(show_main_on_start: bool) {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let mutex_name = to_wide("Local\\FlowLocalSingleInstance");
         let _mutex = CreateMutexW(None, true, pcwstr(&mutex_name));
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if show_main_on_start {
+                let cls = to_wide(HOST_CLASS);
+                if let Ok(existing) = FindWindowExW(HWND_MESSAGE, None, pcwstr(&cls), None)
+                    && !existing.is_invalid()
+                {
+                    let _ = PostMessageW(existing, WM_SHOW_MAIN, WPARAM(0), LPARAM(0));
+                }
+            }
             return;
         }
     }
@@ -386,7 +405,11 @@ fn run_app() {
         Err(_) => return,
     };
 
-    let history = HistoryStore::open(&app_data_dir().join("history.db")).ok();
+    let history = HistoryStore::open(
+        &app_data_dir().join("history.db"),
+        settings.retention_days,
+    )
+    .ok();
 
     let _ = worker_tx.send(WorkerCmd::LoadEngines {
         variant: settings.model_variant,
@@ -412,10 +435,16 @@ fn run_app() {
         event_tx,
         model_ready: false,
         status_line: initial_status,
+        update_status: format!("Installed version v{CURRENT_VERSION}. Ready to check for updates."),
+        update_url: RELEASES_PAGE_URL.to_string(),
+        update_checking: false,
         tick: 0,
     }));
 
     controller.borrow_mut().render_overlay();
+    if show_main_on_start {
+        controller.borrow_mut().open_settings_window();
+    }
     APP.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&controller)));
 
     unsafe {
@@ -478,7 +507,6 @@ fn spawn_asr_worker(rx: Receiver<WorkerCmd>, tx: Sender<AppEvent>, wake_hwnd: is
                             _ => false,
                         };
                         if !cleanup_ready {
-                            // Drop old cleanup process first to free RAM immediately
                             cleanup = None;
                             let tx_status = tx.clone();
                             match CleanupEngine::start_or_download(
@@ -517,6 +545,7 @@ fn spawn_asr_worker(rx: Receiver<WorkerCmd>, tx: Sender<AppEvent>, wake_hwnd: is
                         let Some(eng) = engine.as_ref() else {
                             let _ = tx.send(AppEvent::TranscriptionComplete {
                                 transcript: String::new(),
+                                raw_transcript: String::new(),
                                 audio_ms,
                                 infer_ms: 0,
                                 target_app,
@@ -538,11 +567,11 @@ fn spawn_asr_worker(rx: Receiver<WorkerCmd>, tx: Sender<AppEvent>, wake_hwnd: is
                                 Ok(cleaned) => cleaned,
                                 Err(err) => {
                                     cleanup_error = Some(err);
-                                    raw_transcript
+                                    raw_transcript.clone()
                                 }
                             }
                         } else {
-                            raw_transcript
+                            raw_transcript.clone()
                         };
                         let infer_ms = started.elapsed().as_millis() as u64;
 
@@ -559,6 +588,7 @@ fn spawn_asr_worker(rx: Receiver<WorkerCmd>, tx: Sender<AppEvent>, wake_hwnd: is
 
                         let _ = tx.send(AppEvent::TranscriptionComplete {
                             transcript: final_transcript,
+                            raw_transcript,
                             audio_ms,
                             infer_ms,
                             target_app,
@@ -617,6 +647,7 @@ impl AppController {
                 self.state_machine
                     .set_state(DictationState::Initializing(msg));
                 self.render_overlay();
+                self.refresh_settings_window();
             }
             AppEvent::ModelReady(variant, cleanup_model) => {
                 self.model_ready = true;
@@ -636,6 +667,7 @@ impl AppController {
             }
             AppEvent::TranscriptionComplete {
                 transcript,
+                raw_transcript,
                 audio_ms,
                 infer_ms,
                 target_app,
@@ -646,6 +678,7 @@ impl AppController {
                 if let Some(hist) = &self.history {
                     let _ = hist.record(
                         &transcript,
+                        &raw_transcript,
                         audio_ms,
                         infer_ms,
                         &target_app,
@@ -666,6 +699,33 @@ impl AppController {
                 self.render_overlay();
                 self.refresh_settings_window();
             }
+            AppEvent::UpdateChecked(outcome) => {
+                self.update_checking = false;
+                match outcome {
+                    UpdateCheckOutcome::UpToDate { latest: Some(v) } => {
+                        self.update_status =
+                            format!("You're up to date (installed v{CURRENT_VERSION}, latest v{v}).");
+                        self.update_url = RELEASES_PAGE_URL.to_string();
+                    }
+                    UpdateCheckOutcome::UpToDate { latest: None } => {
+                        self.update_status = format!(
+                            "You're on v{CURRENT_VERSION}. No newer GitHub release found yet."
+                        );
+                        self.update_url = RELEASES_PAGE_URL.to_string();
+                    }
+                    UpdateCheckOutcome::UpdateAvailable { version, url } => {
+                        self.update_status = format!(
+                            "Update available: v{version} (you have v{CURRENT_VERSION}). Click Open release to download."
+                        );
+                        self.update_url = url;
+                    }
+                    UpdateCheckOutcome::Error(err) => {
+                        self.update_status = format!("Update check failed: {err}");
+                        self.update_url = RELEASES_PAGE_URL.to_string();
+                    }
+                }
+                self.refresh_settings_window();
+            }
             AppEvent::SettingsEvent(se) => match se {
                 SettingsUiEvent::Save(updated) => self.apply_settings(updated),
                 SettingsUiEvent::CopyHistory(text) => {
@@ -683,8 +743,29 @@ impl AppController {
                     }
                     self.refresh_settings_window();
                 }
+                SettingsUiEvent::CheckForUpdates => self.start_update_check(),
             },
         }
+    }
+
+    fn start_update_check(&mut self) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_status = "Checking GitHub Releases for updates…".into();
+        self.refresh_settings_window();
+
+        let tx = self.event_tx.clone();
+        let wake_hwnd = self.host_hwnd.0 as isize;
+        thread::Builder::new()
+            .name("flowlocal-update-check".into())
+            .spawn(move || {
+                let outcome = check_for_updates();
+                let _ = tx.send(AppEvent::UpdateChecked(outcome));
+                wake_ui(wake_hwnd);
+            })
+            .ok();
     }
 
     fn handle_overlay_action(&mut self, act: OverlayAction) {
@@ -814,6 +895,13 @@ impl AppController {
                     self.render_overlay();
                 }
             }
+            CMD_CHECK_UPDATES => {
+                self.open_settings_window();
+                if let Some(win) = self.settings_window.as_mut() {
+                    win.navigate_to_updates();
+                }
+                self.start_update_check();
+            }
             CMD_TOGGLE_HANDS_FREE => {
                 let mut updated = self.settings.clone();
                 updated.hands_free_enabled = !updated.hands_free_enabled;
@@ -829,14 +917,14 @@ impl AppController {
                 updated.model_variant = ModelVariant::Int4_46Mb;
                 self.apply_settings(updated);
             }
-            CMD_CLEANUP_SOTTO => {
-                let mut updated = self.settings.clone();
-                updated.cleanup_model = CleanupModel::Sotto350m;
-                self.apply_settings(updated);
-            }
             CMD_CLEANUP_S1_MINI => {
                 let mut updated = self.settings.clone();
                 updated.cleanup_model = CleanupModel::S1Mini;
+                self.apply_settings(updated);
+            }
+            CMD_CLEANUP_SOTTO => {
+                let mut updated = self.settings.clone();
+                updated.cleanup_model = CleanupModel::Sotto350m;
                 self.apply_settings(updated);
             }
             CMD_CLEANUP_OFF => {
@@ -855,10 +943,17 @@ impl AppController {
         let engines_changed = updated.model_variant != self.settings.model_variant
             || updated.cleanup_model != self.settings.cleanup_model
             || updated.threads != self.settings.threads;
+        let retention_changed = updated.retention_days != self.settings.retention_days;
         self.settings = updated.normalized();
         let _ = save_settings(&settings_path(), &self.settings);
         self.hotkey
             .update_modifiers(&self.settings.shortcut_modifiers);
+
+        if retention_changed
+            && let Some(hist) = &self.history
+        {
+            let _ = hist.prune_expired(self.settings.retention_days);
+        }
 
         if engines_changed {
             self.model_ready = false;
@@ -876,19 +971,32 @@ impl AppController {
         self.refresh_settings_window();
     }
 
-    fn open_settings_window(&mut self) {
+    fn collect_history_and_stats(&self) -> (Vec<crate::history::HistoryEntry>, HistoryStats) {
         let entries = self
             .history
             .as_ref()
-            .and_then(|h| h.recent(100).ok())
+            .and_then(|h| h.recent(200).ok())
             .unwrap_or_default();
+        let stats = self
+            .history
+            .as_ref()
+            .and_then(|h| h.stats().ok())
+            .unwrap_or_default();
+        (entries, stats)
+    }
+
+    fn open_settings_window(&mut self) {
+        let (entries, stats) = self.collect_history_and_stats();
         let tx = self.event_tx.clone();
         let wake_hwnd = self.host_hwnd.0 as isize;
         SettingsWindow::show_or_focus(
             &mut self.settings_window,
             &self.settings,
             &entries,
+            stats,
             &self.status_line,
+            &self.update_status,
+            &self.update_url,
             Box::new(move |ev| {
                 let _ = tx.send(AppEvent::SettingsEvent(ev));
                 wake_ui(wake_hwnd);
@@ -897,13 +1005,19 @@ impl AppController {
     }
 
     fn refresh_settings_window(&mut self) {
+        if self.settings_window.is_none() {
+            return;
+        }
+        let (entries, stats) = self.collect_history_and_stats();
         if let Some(win) = self.settings_window.as_mut() {
-            let entries = self
-                .history
-                .as_ref()
-                .and_then(|h| h.recent(100).ok())
-                .unwrap_or_default();
-            win.refresh(&self.settings, &entries, &self.status_line);
+            win.refresh(
+                &self.settings,
+                &entries,
+                stats,
+                &self.status_line,
+                &self.update_status,
+                &self.update_url,
+            );
         }
     }
 
@@ -994,6 +1108,14 @@ unsafe extern "system" fn host_wnd_proc(
             APP.with(|cell| {
                 if let Some(ctrl) = cell.borrow().as_ref() {
                     ctrl.borrow_mut().drain_events();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SHOW_MAIN => {
+            APP.with(|cell| {
+                if let Some(ctrl) = cell.borrow().as_ref() {
+                    ctrl.borrow_mut().open_settings_window();
                 }
             });
             LRESULT(0)

@@ -8,10 +8,10 @@ Hold the global shortcut (default `Ctrl+Win`), speak, and release to insert clea
 
 - **Fast local CPU ASR**: Uses Peel Listen 1 (`71mb` INT8 default, or `46mb` INT4), a 65M-parameter Zipformer transducer (~180 ms for 5 s of speech on CPU).
 - **Local CPU neural speech cleanup (`llama.cpp`)**:
-  - **Sotto LFM2.5-350M** (`scribekey/sotto-cleanup-350m-gguf`, 219 MB Q4_K_M, default) — hybrid Conv+Attn cleanup (~175–280 ms on CPU).
-  - **"S1-mini" by "Superwhisper"** (`superwhisper/s1-mini-GGUF`, 462 MB Q4_K_M) — handles fillers, self-corrections, inverse text normalization, bulleted/numbered lists, email layout, and 4 styling registers (`casual`, `semi-casual`, `semi-formal`, `formal`) with prompt KV caching (~246–364 ms warm on CPU).
+  - **"S1-mini" by "Superwhisper"** (`superwhisper/s1-mini-GGUF`, 462 MB Q4_K_M, **default**) — handles fillers, self-corrections, inverse text normalization, bulleted/numbered lists, email layout, and 4 styling registers (`casual`, `semi-casual`, `semi-formal`, `formal`) with prompt KV caching (~246–364 ms warm on CPU).
+  - **Sotto LFM2.5-350M** (`scribekey/sotto-cleanup-350m-gguf`, 219 MB Q4_K_M) — fastest hybrid Conv+Attn prose cleanup (~175–280 ms on CPU).
   - **Off (Raw Peel)** — unloads the cleanup server completely for 0 MB extra RAM and raw ASR output.
-- **Native Rust Windows app**: Warm Ember on Obsidian Glass floating pill (non-activating, draggable), dark Win32 Settings & History window, system tray switcher, WASAPI microphone capture with automatic 16 kHz mono resampling, global `WH_KEYBOARD_LL` push-to-talk + double-tap hands-free mode, and safe clipboard/Unicode insertion.
+- **Full native desktop app**: Opens the Warm Ember on Obsidian Glass desktop window on launch (pass `--background` for tray-only startup) with live **Words & Insights** metrics, searchable **History** (copy cleaned or raw Peel text), **Keyboard shortcut**, **Microphone**, **Speech & cleanup**, **Privacy & storage** (configurable retention), **System status**, and **Updates** (GitHub Releases checker), plus the draggable floating status pill and system tray menu.
 - **Hotword boosting**: Add custom names and technical terms in Settings to bias Peel's beam search.
 - **Local history**: SQLite history at `%LOCALAPPDATA%\FlowLocal\history.db` (30-day retention).
 
@@ -51,9 +51,9 @@ cargo run --release -- --bench-cleanup "so um send it by friday no wait thursday
 To build a portable release (or an Inno Setup 6 installer):
 
 ```powershell
-.\pack.ps1 -Version 2.1.0 -PortableOnly
+.\pack.ps1 -Version 2.2.0 -PortableOnly
 # Or with Inno Setup 6 installed:
-.\pack.ps1 -Version 2.1.0
+.\pack.ps1 -Version 2.2.0
 ```
 
 ## Model attribution & licenses

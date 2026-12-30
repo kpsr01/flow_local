@@ -38,10 +38,10 @@ impl ModelVariant {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CleanupModel {
     #[default]
-    #[serde(rename = "sotto-350m")]
-    Sotto350m,
     #[serde(rename = "s1-mini")]
     S1Mini,
+    #[serde(rename = "sotto-350m")]
+    Sotto350m,
     #[serde(rename = "off")]
     Off,
 }
@@ -153,6 +153,7 @@ pub struct AppSettings {
     pub cleanup_styling: CleanupStyling,
     pub cleanup_structure: CleanupStructure,
     pub cleanup_context: CleanupContext,
+    pub retention_days: u32,
     pub threads: i32,
     pub hotwords: Vec<String>,
     pub microphone: Option<String>,
@@ -167,10 +168,11 @@ impl Default for AppSettings {
             hands_free_enabled: true,
             double_tap_interval_ms: 400,
             model_variant: ModelVariant::Int8_71Mb,
-            cleanup_model: CleanupModel::Sotto350m,
+            cleanup_model: CleanupModel::S1Mini,
             cleanup_styling: CleanupStyling::SemiFormal,
             cleanup_structure: CleanupStructure::Prose,
             cleanup_context: CleanupContext::General,
+            retention_days: 30,
             threads: default_threads(),
             hotwords: Vec::new(),
             microphone: None,
@@ -203,6 +205,9 @@ impl AppSettings {
         }
         self.shortcut_modifiers = mods;
         self.double_tap_interval_ms = self.double_tap_interval_ms.clamp(150, 2000);
+        if !matches!(self.retention_days, 0 | 7 | 30 | 90) {
+            self.retention_days = 30;
+        }
         self.threads = self.threads.clamp(1, 16);
         self.hotwords = self
             .hotwords

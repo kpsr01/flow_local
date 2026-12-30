@@ -1,11 +1,12 @@
 use crate::audio::list_input_devices;
 use crate::cleanup::LLAMA_CPP_RELEASE;
-use crate::history::HistoryEntry;
+use crate::history::{HistoryEntry, HistoryStats, count_words, format_relative_time};
 use crate::settings::{
     AppSettings, CleanupContext, CleanupModel, CleanupStructure, CleanupStyling, ModelVariant,
     app_data_dir, cleanup_models_dir, models_dir,
 };
 use crate::ui::{pcwstr, to_wide};
+use crate::update::CURRENT_VERSION;
 use std::ptr;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
@@ -47,20 +48,22 @@ enum NavPage {
     Shortcuts,
     Microphone,
     Model,
+    Privacy,
     Status,
+    Updates,
 }
 
-const NAV_ITEMS: [(NavPage, &str, &str, &str); 6] = [
+const NAV_ITEMS: [(NavPage, &str, &str, &str); 8] = [
     (
         NavPage::General,
         "Get started",
-        "Start dictating and choose how recordings behave.",
+        "Your dictation insights, shortcut, and hands-free behavior.",
         "\u{E768}",
     ),
     (
         NavPage::History,
         "History",
-        "Find, review, copy, and recover past dictations.",
+        "Find, review, copy cleaned or raw transcripts, and manage history.",
         "\u{E81C}",
     ),
     (
@@ -77,15 +80,27 @@ const NAV_ITEMS: [(NavPage, &str, &str, &str); 6] = [
     ),
     (
         NavPage::Model,
-        "Speech model",
+        "Speech & cleanup",
         "Choose Peel Listen 1 ASR, local CPU speech cleanup, and boosted hotwords.",
         "\u{E7F5}",
     ),
     (
+        NavPage::Privacy,
+        "Privacy & storage",
+        "Control local retention, storage, and history deletion.",
+        "\u{E72E}",
+    ),
+    (
         NavPage::Status,
         "System status",
-        "Check local speech model, runtime, and storage.",
+        "Check local speech models, runtime, and diagnostics.",
         "\u{E9D9}",
+    ),
+    (
+        NavPage::Updates,
+        "Updates",
+        "Check GitHub Releases for new FlowLocal versions.",
+        "\u{E895}",
     ),
 ];
 
@@ -94,6 +109,7 @@ pub enum SettingsUiEvent {
     CopyHistory(String),
     DeleteHistory(i64),
     ClearHistory,
+    CheckForUpdates,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,11 +130,17 @@ enum ClickTarget {
     SelectStructure(CleanupStructure),
     SelectContext(CleanupContext),
     SaveModel,
+    SelectRetention(u32),
+    SavePrivacy,
+    ToggleFailedOnly,
     HistoryRow(usize),
     CopyTranscript,
+    CopyRawTranscript,
     DeleteTranscript,
     ClearHistory,
     OpenDataFolder,
+    CheckForUpdates,
+    OpenReleasePage,
 }
 
 #[derive(Clone, Copy)]
@@ -141,12 +163,17 @@ struct WindowState {
     draft_styling: CleanupStyling,
     draft_structure: CleanupStructure,
     draft_context: CleanupContext,
+    draft_retention_days: u32,
+    history_failed_only: bool,
     mic_names: Vec<String>,
     history: Vec<HistoryEntry>,
+    stats: HistoryStats,
     filtered_indices: Vec<usize>,
     selected_history: Option<usize>,
     history_scroll: i32,
     status_line: String,
+    update_status: String,
+    update_url: String,
     feedback_msg: String,
     hover: Option<ClickTarget>,
     hit_boxes: Vec<HitBox>,
@@ -166,16 +193,20 @@ pub struct SettingsWindow {
 }
 
 impl SettingsWindow {
+    #[allow(clippy::too_many_arguments)]
     pub fn show_or_focus(
         slot: &mut Option<Self>,
         settings: &AppSettings,
         history: &[HistoryEntry],
+        stats: HistoryStats,
         status: &str,
+        update_status: &str,
+        update_url: &str,
         on_event: Box<dyn Fn(SettingsUiEvent)>,
     ) {
         if let Some(existing) = slot.as_mut() {
             if unsafe { IsWindow(existing.hwnd).as_bool() } {
-                existing.refresh(settings, history, status);
+                existing.refresh(settings, history, stats, status, update_status, update_url);
                 unsafe {
                     let _ = ShowWindow(existing.hwnd, SW_SHOW);
                     let _ = SetForegroundWindow(existing.hwnd);
@@ -184,18 +215,46 @@ impl SettingsWindow {
             }
             *slot = None;
         }
-        if let Ok(win) = Self::create(settings, history, status, on_event) {
+        if let Ok(win) = Self::create(
+            settings,
+            history,
+            stats,
+            status,
+            update_status,
+            update_url,
+            on_event,
+        ) {
             *slot = Some(win);
         }
     }
 
-    pub fn refresh(&mut self, settings: &AppSettings, history: &[HistoryEntry], status: &str) {
+    pub fn navigate_to_updates(&mut self) {
         if self.state_ptr.is_null() || !unsafe { IsWindow(self.hwnd).as_bool() } {
             return;
         }
         unsafe {
             let st = &mut *self.state_ptr;
-            st.sync_from_app(settings, history, status);
+            st.page = NavPage::Updates;
+            layout_native_edits(st);
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    pub fn refresh(
+        &mut self,
+        settings: &AppSettings,
+        history: &[HistoryEntry],
+        stats: HistoryStats,
+        status: &str,
+        update_status: &str,
+        update_url: &str,
+    ) {
+        if self.state_ptr.is_null() || !unsafe { IsWindow(self.hwnd).as_bool() } {
+            return;
+        }
+        unsafe {
+            let st = &mut *self.state_ptr;
+            st.sync_from_app(settings, history, stats, status, update_status, update_url);
             layout_native_edits(st);
             let _ = InvalidateRect(self.hwnd, None, false);
         }
@@ -204,7 +263,10 @@ impl SettingsWindow {
     fn create(
         settings: &AppSettings,
         history: &[HistoryEntry],
+        stats: HistoryStats,
         status: &str,
+        update_status: &str,
+        update_url: &str,
         on_event: Box<dyn Fn(SettingsUiEvent)>,
     ) -> Result<Self, String> {
         unsafe {
@@ -224,8 +286,8 @@ impl SettingsWindow {
 
             let sw = GetSystemMetrics(SM_CXSCREEN).max(1280);
             let sh = GetSystemMetrics(SM_CYSCREEN).max(800);
-            let w = (1060).min(sw - 60);
-            let h = (740).min(sh - 80);
+            let w = (1140).min(sw - 60);
+            let h = (760).min(sh - 70);
             let x = (sw - w) / 2;
             let y = (sh - h) / 2;
 
@@ -296,12 +358,17 @@ impl SettingsWindow {
                 draft_styling: settings.cleanup_styling,
                 draft_structure: settings.cleanup_structure,
                 draft_context: settings.cleanup_context,
+                draft_retention_days: settings.retention_days,
+                history_failed_only: false,
                 mic_names: list_input_devices(),
                 history: history.to_vec(),
+                stats,
                 filtered_indices: (0..history.len()).collect(),
                 selected_history: if history.is_empty() { None } else { Some(0) },
                 history_scroll: 0,
                 status_line: status.to_string(),
+                update_status: update_status.to_string(),
+                update_url: update_url.to_string(),
                 feedback_msg: "Ready to dictate.".into(),
                 hover: None,
                 hit_boxes: Vec::new(),
@@ -345,7 +412,15 @@ impl Drop for SettingsWindow {
 }
 
 impl WindowState {
-    fn sync_from_app(&mut self, settings: &AppSettings, history: &[HistoryEntry], status: &str) {
+    fn sync_from_app(
+        &mut self,
+        settings: &AppSettings,
+        history: &[HistoryEntry],
+        stats: HistoryStats,
+        status: &str,
+        update_status: &str,
+        update_url: &str,
+    ) {
         self.settings = settings.clone();
         self.draft_mods = mods_to_bools(&settings.shortcut_modifiers);
         self.draft_hands_free = settings.hands_free_enabled;
@@ -356,8 +431,12 @@ impl WindowState {
         self.draft_styling = settings.cleanup_styling;
         self.draft_structure = settings.cleanup_structure;
         self.draft_context = settings.cleanup_context;
+        self.draft_retention_days = settings.retention_days;
         self.history = history.to_vec();
+        self.stats = stats;
         self.status_line = status.to_string();
+        self.update_status = update_status.to_string();
+        self.update_url = update_url.to_string();
         self.rebuild_history_filter();
         self.populate_edit_values();
     }
@@ -379,9 +458,12 @@ impl WindowState {
             .iter()
             .enumerate()
             .filter(|(_, e)| {
-                query.is_empty()
+                let failed_ok = !self.history_failed_only || e.error.is_some();
+                let query_ok = query.is_empty()
                     || e.transcript.to_ascii_lowercase().contains(&query)
-                    || e.target_app.to_ascii_lowercase().contains(&query)
+                    || e.raw_transcript.to_ascii_lowercase().contains(&query)
+                    || e.target_app.to_ascii_lowercase().contains(&query);
+                failed_ok && query_ok
             })
             .map(|(i, _)| i)
             .collect();
@@ -444,6 +526,7 @@ impl WindowState {
             cleanup_styling: self.draft_styling,
             cleanup_structure: self.draft_structure,
             cleanup_context: self.draft_context,
+            retention_days: self.draft_retention_days,
             threads: self.settings.threads,
             hotwords,
             microphone: if self.draft_follow_default_mic {
@@ -546,6 +629,22 @@ impl WindowState {
                 );
                 (self.on_event)(SettingsUiEvent::Save(updated));
             }
+            ClickTarget::SelectRetention(days) => {
+                self.draft_retention_days = days;
+            }
+            ClickTarget::SavePrivacy => {
+                let updated = self.build_updated_settings();
+                self.feedback_msg = if updated.retention_days == 0 {
+                    "Retention set to keep history forever.".into()
+                } else {
+                    format!("Retention set to {} days.", updated.retention_days)
+                };
+                (self.on_event)(SettingsUiEvent::Save(updated));
+            }
+            ClickTarget::ToggleFailedOnly => {
+                self.history_failed_only = !self.history_failed_only;
+                self.rebuild_history_filter();
+            }
             ClickTarget::HistoryRow(entry_idx) => {
                 self.selected_history = Some(entry_idx);
                 unsafe { self.update_transcript_box() };
@@ -555,8 +654,23 @@ impl WindowState {
                     && let Some(entry) = self.history.get(idx)
                     && !entry.transcript.is_empty()
                 {
-                    self.feedback_msg = "Transcript copied to clipboard.".into();
+                    self.feedback_msg = "Cleaned transcript copied to clipboard.".into();
                     (self.on_event)(SettingsUiEvent::CopyHistory(entry.transcript.clone()));
+                }
+            }
+            ClickTarget::CopyRawTranscript => {
+                if let Some(idx) = self.selected_history
+                    && let Some(entry) = self.history.get(idx)
+                {
+                    let raw = if entry.raw_transcript.is_empty() {
+                        &entry.transcript
+                    } else {
+                        &entry.raw_transcript
+                    };
+                    if !raw.is_empty() {
+                        self.feedback_msg = "Raw Peel transcript copied to clipboard.".into();
+                        (self.on_event)(SettingsUiEvent::CopyHistory(raw.clone()));
+                    }
                 }
             }
             ClickTarget::DeleteTranscript => {
@@ -578,6 +692,15 @@ impl WindowState {
                 let open = to_wide("open");
                 let path_w = to_wide(&dir.to_string_lossy());
                 ShellExecuteW(self.hwnd, pcwstr(&open), pcwstr(&path_w), None, None, SW_SHOW);
+            },
+            ClickTarget::CheckForUpdates => {
+                self.feedback_msg = "Checking GitHub Releases…".into();
+                (self.on_event)(SettingsUiEvent::CheckForUpdates);
+            }
+            ClickTarget::OpenReleasePage => unsafe {
+                let open = to_wide("open");
+                let uri = to_wide(&self.update_url);
+                ShellExecuteW(self.hwnd, pcwstr(&open), pcwstr(&uri), None, None, SW_SHOW);
             },
         }
         unsafe {
@@ -671,7 +794,7 @@ unsafe fn layout_native_edits(st: &mut WindowState) {
         match st.page {
             NavPage::General => {
                 let x = content_x + px(480.0);
-                let y = card_top + px(258.0);
+                let y = card_top + px(352.0);
                 let _ = MoveWindow(st.edit_doubletap, x, y, px(84.0), px(28.0), true);
                 let _ = ShowWindow(st.edit_doubletap, SW_SHOW);
             }
@@ -688,7 +811,7 @@ unsafe fn layout_native_edits(st: &mut WindowState) {
                 let _ = ShowWindow(st.edit_hotwords, SW_SHOW);
             }
             NavPage::History => {
-                let search_w = (content_w - px(140.0)).max(px(180.0));
+                let search_w = (content_w - px(262.0)).max(px(180.0));
                 let _ = MoveWindow(st.edit_search, content_x + px(12.0), card_top + px(8.0), search_w - px(24.0), px(24.0), true);
                 let _ = ShowWindow(st.edit_search, SW_SHOW);
 
@@ -697,7 +820,7 @@ unsafe fn layout_native_edits(st: &mut WindowState) {
                 let left_w = ((content_w as f32) * 0.44).round() as i32;
                 let right_x = content_x + left_w + px(16.0);
                 let right_w = (content_w - left_w - px(16.0)).max(px(200.0));
-                let text_h = (split_h - px(190.0)).max(px(90.0));
+                let text_h = (split_h - px(198.0)).max(px(90.0));
                 let _ = MoveWindow(
                     st.edit_transcript,
                     right_x + px(22.0),
@@ -911,6 +1034,7 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
         }
 
         // Bottom nav version
+        let nav_ver = format!("v{CURRENT_VERSION} · Peel + CPU SLM");
         text_ops.push(TextOp::new(
             RECT {
                 left: px(24.0),
@@ -918,7 +1042,7 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 right: rail_w - px(16.0),
                 bottom: h - px(14.0),
             },
-            "v2.1.0 · Peel + CPU SLM",
+            &nav_ver,
             "Segoe UI",
             px(12.0),
             FW_NORMAL.0 as i32,
@@ -967,27 +1091,90 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
         let card_top = px(106.0);
         match st.page {
             NavPage::General => {
-                let card_h = px(370.0);
+                // Top 4 Insights / Words KPI cards
+                let gap = px(12.0);
+                let kpi_w = (content_w - gap * 3) / 4;
+                let kpi_h = px(82.0);
+                let wpm_str = if st.stats.avg_wpm > 0 {
+                    format!("{} WPM", st.stats.avg_wpm)
+                } else {
+                    "—".to_string()
+                };
+                let lat_str = if st.stats.avg_infer_ms > 0 {
+                    format!("{} ms", st.stats.avg_infer_ms)
+                } else {
+                    "—".to_string()
+                };
+                let kpis = [
+                    (
+                        "WORDS DICTATED",
+                        st.stats.total_words.to_string(),
+                        format!("{} today", st.stats.today_words),
+                    ),
+                    (
+                        "DICTATIONS",
+                        st.stats.total_dictations.to_string(),
+                        format!("{:.1} min spoken", st.stats.total_audio_ms as f64 / 60_000.0),
+                    ),
+                    (
+                        "SPEAKING PACE",
+                        wpm_str,
+                        "average across clips".to_string(),
+                    ),
+                    (
+                        "AVG LATENCY",
+                        lat_str,
+                        format!("Peel + {}", st.settings.cleanup_model.short_label()),
+                    ),
+                ];
+                for (i, (label, val, sub)) in kpis.iter().enumerate() {
+                    let kx = content_x + (i as i32) * (kpi_w + gap);
+                    draw_round_card(
+                        pixels, w, h, kx, card_top, kpi_w, kpi_h, 10.0 * s,
+                        (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
+                    );
+                    text_ops.push(TextOp::new(
+                        RECT { left: kx + px(14.0), top: card_top + px(10.0), right: kx + kpi_w - px(10.0), bottom: card_top + px(24.0) },
+                        label,
+                        "Segoe UI", px(10.0), FW_SEMIBOLD.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_SINGLELINE,
+                    ));
+                    text_ops.push(TextOp::new(
+                        RECT { left: kx + px(14.0), top: card_top + px(27.0), right: kx + kpi_w - px(10.0), bottom: card_top + px(56.0) },
+                        val,
+                        "Segoe UI", px(21.0), FW_SEMIBOLD.0 as i32,
+                        if i == 0 { rgb(0xFF, 0xB1, 0x8C) } else { rgb(0xF4, 0xF1, 0xEB) },
+                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    ));
+                    text_ops.push(TextOp::new(
+                        RECT { left: kx + px(14.0), top: card_top + px(58.0), right: kx + kpi_w - px(10.0), bottom: card_top + px(76.0) },
+                        sub,
+                        "Segoe UI", px(11.0), FW_NORMAL.0 as i32, rgb(0x8E, 0x8A, 0x82), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    ));
+                }
+
+                // Main Get Started card below KPIs
+                let main_y = card_top + kpi_h + px(14.0);
+                let card_h = px(366.0);
                 draw_round_card(
-                    pixels, w, h, content_x, card_top, content_w, card_h, 10.0 * s,
+                    pixels, w, h, content_x, main_y, content_w, card_h, 10.0 * s,
                     (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
                 );
                 let inner_x = content_x + px(24.0);
                 let inner_w = content_w - px(48.0);
 
                 text_ops.push(TextOp::new(
-                    RECT { left: inner_x, top: card_top + px(22.0), right: inner_x + inner_w, bottom: card_top + px(46.0) },
+                    RECT { left: inner_x, top: main_y + px(20.0), right: inner_x + inner_w, bottom: main_y + px(44.0) },
                     "Speak anywhere. Keep your words here.",
                     "Segoe UI", px(17.0), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
                 ));
                 text_ops.push(TextOp::new(
-                    RECT { left: inner_x, top: card_top + px(50.0), right: inner_x + inner_w, bottom: card_top + px(92.0) },
-                    "Focus a text field in any app, hold your shortcut, and speak. Release to insert the result. Runs 100% locally on your CPU with Peel Listen 1 and neural speech cleanup.",
+                    RECT { left: inner_x, top: main_y + px(46.0), right: inner_x + inner_w, bottom: main_y + px(86.0) },
+                    "Focus a text field in any app, hold your shortcut, and speak. Release to insert clean text. Runs 100% locally on your CPU.",
                     "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_WORDBREAK,
                 ));
 
                 // Shortcut Hero Box (#252329)
-                let hero_y = card_top + px(102.0);
+                let hero_y = main_y + px(96.0);
                 draw_round_card(
                     pixels, w, h, inner_x, hero_y, inner_w, px(92.0), 8.0 * s,
                     (0x25, 0x23, 0x29), (0x3A, 0x36, 0x42),
@@ -1003,44 +1190,48 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                     &chord,
                     "Segoe UI", px(24.0), FW_SEMIBOLD.0 as i32, rgb(0xFF, 0xB1, 0x8C), DT_LEFT | DT_SINGLELINE,
                 ));
+                let hero_sub = format!(
+                    "Hold to talk · release to insert · Escape to cancel · Active: Peel {} + {}",
+                    st.settings.model_variant.label(),
+                    st.settings.cleanup_model.label()
+                );
                 text_ops.push(TextOp::new(
                     RECT { left: inner_x + px(16.0), top: hero_y + px(64.0), right: inner_x + inner_w - px(16.0), bottom: hero_y + px(84.0) },
-                    "Hold to talk · release to insert · Escape to cancel",
-                    "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_SINGLELINE,
+                    &hero_sub,
+                    "Segoe UI", px(12.0), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
                 ));
 
                 // Hands-free section
                 text_ops.push(TextOp::new(
-                    RECT { left: inner_x, top: card_top + px(214.0), right: inner_x + inner_w, bottom: card_top + px(238.0) },
+                    RECT { left: inner_x, top: main_y + px(210.0), right: inner_x + inner_w, bottom: main_y + px(234.0) },
                     "Hands-free recording",
                     "Segoe UI", px(16.0), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
                 ));
                 draw_checkbox(
                     pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
-                    inner_x, card_top + px(260.0),
+                    inner_x, main_y + px(258.0),
                     "Hands-free double-tap recording",
                     st.draft_hands_free,
                     st.hover == Some(ClickTarget::ToggleHandsFree),
                     ClickTarget::ToggleHandsFree,
                 );
                 text_ops.push(TextOp::new(
-                    RECT { left: content_x + px(300.0), top: card_top + px(258.0), right: content_x + px(474.0), bottom: card_top + px(286.0) },
+                    RECT { left: content_x + px(300.0), top: main_y + px(256.0), right: content_x + px(474.0), bottom: main_y + px(284.0) },
                     "Double-tap window (ms):",
                     "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 ));
-                // Dark border around edit_doubletap
                 draw_round_card(
                     pixels, w, h,
-                    content_x + px(478.0), card_top + px(256.0), px(88.0), px(32.0), 6.0 * s,
+                    content_x + px(478.0), main_y + px(254.0), px(88.0), px(32.0), 6.0 * s,
                     (0x23, 0x23, 0x29), (0x3D, 0x3D, 0x48),
                 );
 
                 // Save button + status
                 let btn_r = RECT {
                     left: inner_x,
-                    top: card_top + px(308.0),
+                    top: main_y + px(306.0),
                     right: inner_x + px(130.0),
-                    bottom: card_top + px(344.0),
+                    bottom: main_y + px(342.0),
                 };
                 draw_button(
                     pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
@@ -1265,15 +1456,15 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 let third_w = (inner_w - px(20.0)) / 3;
                 let cleanup_opts = [
                     (
-                        CleanupModel::Sotto350m,
-                        "Sotto LFM2.5-350M",
-                        "Default · 219 MB · Fastest prose",
+                        CleanupModel::S1Mini,
+                        "\"S1-mini\" by Superwhisper",
+                        "Default · 462 MB · Corrections, lists, tone",
                         inner_x,
                     ),
                     (
-                        CleanupModel::S1Mini,
-                        "\"S1-mini\" by Superwhisper",
-                        "462 MB · Corrections, lists, tone",
+                        CleanupModel::Sotto350m,
+                        "Sotto LFM2.5-350M",
+                        "219 MB · Fastest prose cleanup",
                         inner_x + third_w + px(10.0),
                     ),
                     (
@@ -1419,14 +1610,26 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 ));
             }
             NavPage::History => {
-                // Search bar + Clear button
-                let search_w = (content_w - px(140.0)).max(px(180.0));
+                // Search bar + Failed-only chip + Clear button
+                let search_w = (content_w - px(262.0)).max(px(180.0));
                 draw_round_card(
                     pixels, w, h, content_x, card_top, search_w, px(38.0), 7.0 * s,
                     (0x23, 0x23, 0x29), (0x38, 0x38, 0x44),
                 );
+                let fail_r = RECT {
+                    left: content_x + search_w + px(10.0),
+                    top: card_top,
+                    right: content_x + search_w + px(120.0),
+                    bottom: card_top + px(38.0),
+                };
+                draw_chip(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    fail_r, "Failed only", st.history_failed_only,
+                    st.hover == Some(ClickTarget::ToggleFailedOnly),
+                    ClickTarget::ToggleFailedOnly,
+                );
                 let clear_r = RECT {
-                    left: content_x + search_w + px(12.0),
+                    left: fail_r.right + px(10.0),
                     top: card_top,
                     right: content_x + content_w,
                     bottom: card_top + px(38.0),
@@ -1452,7 +1655,7 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 if st.filtered_indices.is_empty() {
                     text_ops.push(TextOp::new(
                         RECT { left: content_x + px(18.0), top: split_y + px(30.0), right: content_x + left_w - px(18.0), bottom: split_y + split_h - px(30.0) },
-                        "No transcripts yet.\nHold your shortcut and speak to see dictations here.",
+                        "No transcripts match.\nHold your shortcut and speak to see dictations here.",
                         "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_CENTER | DT_WORDBREAK,
                     ));
                 } else {
@@ -1482,12 +1685,13 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                         } else {
                             entry.transcript.as_str()
                         };
+                        let wc = count_words(&entry.transcript);
+                        let when = format_relative_time(entry.created_unix);
                         let details = format!(
-                            "{:.1}s · {} ms · {} · {}",
+                            "{when} · {wc} words · {:.1}s · {} ms · {}",
                             entry.audio_ms as f64 / 1000.0,
                             entry.infer_ms,
-                            entry.target_app,
-                            entry.method
+                            entry.target_app
                         );
                         text_ops.push(TextOp::new(
                             RECT { left: r.left + px(12.0), top: r.top + px(8.0), right: r.right - px(10.0), bottom: r.top + px(30.0) },
@@ -1517,11 +1721,11 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 ));
                 text_ops.push(TextOp::new(
                     RECT { left: right_x + px(20.0), top: split_y + px(42.0), right: right_x + right_w - px(20.0), bottom: split_y + px(62.0) },
-                    "Review, copy, or remove a saved dictation.",
+                    "Review, copy cleaned or raw Peel text, or delete a saved dictation.",
                     "Segoe UI", px(12.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_SINGLELINE,
                 ));
 
-                let text_h = (split_h - px(190.0)).max(px(90.0));
+                let text_h = (split_h - px(198.0)).max(px(90.0));
                 draw_round_card(
                     pixels, w, h,
                     right_x + px(20.0), split_y + px(68.0), right_w - px(40.0), text_h + px(4.0), 7.0 * s,
@@ -1529,33 +1733,45 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 );
 
                 let act_y = split_y + px(84.0) + text_h;
-                let copy_r = RECT { left: right_x + px(20.0), top: act_y, right: right_x + px(158.0), bottom: act_y + px(36.0) };
+                let copy_r = RECT { left: right_x + px(20.0), top: act_y, right: right_x + px(152.0), bottom: act_y + px(36.0) };
                 draw_button(
                     pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
-                    copy_r, "Copy transcript", true,
+                    copy_r, "Copy cleaned", true,
                     st.hover == Some(ClickTarget::CopyTranscript),
                     ClickTarget::CopyTranscript,
                 );
-                let del_r = RECT { left: copy_r.right + px(10.0), top: act_y, right: copy_r.right + px(132.0), bottom: act_y + px(36.0) };
+                let raw_r = RECT { left: copy_r.right + px(8.0), top: act_y, right: copy_r.right + px(136.0), bottom: act_y + px(36.0) };
                 draw_button(
                     pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
-                    del_r, "Delete entry", false,
+                    raw_r, "Copy raw Peel", false,
+                    st.hover == Some(ClickTarget::CopyRawTranscript),
+                    ClickTarget::CopyRawTranscript,
+                );
+                let del_r = RECT { left: raw_r.right + px(8.0), top: act_y, right: raw_r.right + px(116.0), bottom: act_y + px(36.0) };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    del_r, "Delete", false,
                     st.hover == Some(ClickTarget::DeleteTranscript),
                     ClickTarget::DeleteTranscript,
                 );
 
                 if let Some(sel) = st.selected_history.and_then(|i| st.history.get(i)) {
+                    let raw_note = if !sel.raw_transcript.is_empty() && sel.raw_transcript != sel.transcript {
+                        format!("\nRaw Peel: {}", sel.raw_transcript)
+                    } else {
+                        String::new()
+                    };
                     let meta = format!(
-                        "App: {}  ·  Audio: {:.1}s  ·  Inference: {} ms  ·  Method: {}  ·  Entry #{} (ts {})",
+                        "App: {}  ·  {} words  ·  Audio: {:.1}s  ·  Total: {} ms  ·  Method: {}{}",
                         sel.target_app,
+                        count_words(&sel.transcript),
                         sel.audio_ms as f64 / 1000.0,
                         sel.infer_ms,
                         sel.method,
-                        sel.id,
-                        sel.created_unix
+                        raw_note
                     );
                     text_ops.push(TextOp::new(
-                        RECT { left: right_x + px(20.0), top: copy_r.bottom + px(12.0), right: right_x + right_w - px(20.0), bottom: split_y + split_h - px(10.0) },
+                        RECT { left: right_x + px(20.0), top: copy_r.bottom + px(10.0), right: right_x + right_w - px(20.0), bottom: split_y + split_h - px(8.0) },
                         &meta,
                         "Segoe UI", px(11.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C),
                         DT_LEFT | DT_WORDBREAK,
@@ -1568,8 +1784,103 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                     "Segoe UI", px(12.0), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_SINGLELINE,
                 ));
             }
+            NavPage::Privacy => {
+                let card_h = px(360.0);
+                draw_round_card(
+                    pixels, w, h, content_x, card_top, content_w, card_h, 10.0 * s,
+                    (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
+                );
+                let inner_x = content_x + px(24.0);
+                let inner_w = content_w - px(48.0);
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(22.0), right: inner_x + inner_w, bottom: card_top + px(46.0) },
+                    "100% local privacy & storage",
+                    "Segoe UI", px(17.0), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
+                ));
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(48.0), right: inner_x + inner_w, bottom: card_top + px(88.0) },
+                    "Audio is captured in memory only and never saved to disk. Transcripts stay in a local SQLite database on this PC — nothing is sent to the cloud.",
+                    "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_WORDBREAK,
+                ));
+
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(106.0), right: inner_x + inner_w, bottom: card_top + px(130.0) },
+                    "Transcript history retention",
+                    "Segoe UI", px(15.0), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
+                ));
+                let mut rx = inner_x;
+                for (days, lbl) in [(7u32, "7 days"), (30, "30 days"), (90, "90 days"), (0, "Forever")] {
+                    let r = RECT {
+                        left: rx,
+                        top: card_top + px(138.0),
+                        right: rx + px(92.0),
+                        bottom: card_top + px(170.0),
+                    };
+                    draw_chip(
+                        pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                        r, lbl, st.draft_retention_days == days,
+                        st.hover == Some(ClickTarget::SelectRetention(days)),
+                        ClickTarget::SelectRetention(days),
+                    );
+                    rx = r.right + px(10.0);
+                }
+
+                let stats_line = format!(
+                    "Currently storing {} dictation(s) ({} words) in {}",
+                    st.stats.total_dictations,
+                    st.stats.total_words,
+                    app_data_dir().join("history.db").display()
+                );
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(190.0), right: inner_x + inner_w, bottom: card_top + px(230.0) },
+                    &stats_line,
+                    "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_WORDBREAK,
+                ));
+
+                let save_r = RECT {
+                    left: inner_x,
+                    top: card_top + px(252.0),
+                    right: inner_x + px(142.0),
+                    bottom: card_top + px(288.0),
+                };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    save_r, "Save retention", true,
+                    st.hover == Some(ClickTarget::SavePrivacy),
+                    ClickTarget::SavePrivacy,
+                );
+                let del_all_r = RECT {
+                    left: save_r.right + px(10.0),
+                    top: save_r.top,
+                    right: save_r.right + px(158.0),
+                    bottom: save_r.bottom,
+                };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    del_all_r, "Delete all history", false,
+                    st.hover == Some(ClickTarget::ClearHistory),
+                    ClickTarget::ClearHistory,
+                );
+                let open_r = RECT {
+                    left: del_all_r.right + px(10.0),
+                    top: save_r.top,
+                    right: del_all_r.right + px(158.0),
+                    bottom: save_r.bottom,
+                };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    open_r, "Open data folder", false,
+                    st.hover == Some(ClickTarget::OpenDataFolder),
+                    ClickTarget::OpenDataFolder,
+                );
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: save_r.bottom + px(14.0), right: inner_x + inner_w, bottom: save_r.bottom + px(36.0) },
+                    &st.feedback_msg,
+                    "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_SINGLELINE,
+                ));
+            }
             NavPage::Status => {
-                let card_h = px(406.0);
+                let card_h = px(460.0);
                 draw_round_card(
                     pixels, w, h, content_x, card_top, content_w, card_h, 10.0 * s,
                     (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
@@ -1606,28 +1917,31 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                     "Neural SLM only (no deterministic rules)".to_string()
                 };
                 let rows = [
+                    ("Version", format!("v{CURRENT_VERSION} (Rust x64 native)")),
                     ("Status", st.status_line.clone()),
                     ("ASR Engine", format!("Peel Listen 1 · {} · {} CPU threads", st.settings.model_variant.label(), st.settings.threads)),
                     ("Cleanup Engine", cleanup_desc),
+                    ("Microphone", st.settings.microphone.clone().unwrap_or_else(|| "Windows default input".into())),
+                    ("Boosted words", format!("{} hotword(s)", st.settings.hotwords.len())),
                     ("ASR models", models_dir().to_string_lossy().to_string()),
                     ("Cleanup models", cleanup_models_dir().to_string_lossy().to_string()),
                     ("History database", app_data_dir().join("history.db").to_string_lossy().to_string()),
                     ("Latency", avg_infer),
                     ("Post-processing", post_desc),
                 ];
-                let mut ry = card_top + px(60.0);
+                let mut ry = card_top + px(56.0);
                 for (k, v) in rows {
                     text_ops.push(TextOp::new(
-                        RECT { left: inner_x, top: ry, right: inner_x + px(160.0), bottom: ry + px(26.0) },
+                        RECT { left: inner_x, top: ry, right: inner_x + px(160.0), bottom: ry + px(24.0) },
                         k,
-                        "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                        "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                     ));
                     text_ops.push(TextOp::new(
-                        RECT { left: inner_x + px(166.0), top: ry, right: inner_x + inner_w, bottom: ry + px(26.0) },
+                        RECT { left: inner_x + px(166.0), top: ry, right: inner_x + inner_w, bottom: ry + px(24.0) },
                         &v,
-                        "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xF2, 0xF0, 0xEC), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xF2, 0xF0, 0xEC), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                     ));
-                    ry += px(32.0);
+                    ry += px(29.0);
                 }
 
                 let open_r = RECT {
@@ -1642,6 +1956,62 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                     st.hover == Some(ClickTarget::OpenDataFolder),
                     ClickTarget::OpenDataFolder,
                 );
+            }
+            NavPage::Updates => {
+                let card_h = px(270.0);
+                draw_round_card(
+                    pixels, w, h, content_x, card_top, content_w, card_h, 10.0 * s,
+                    (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
+                );
+                let inner_x = content_x + px(24.0);
+                let inner_w = content_w - px(48.0);
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(22.0), right: inner_x + inner_w, bottom: card_top + px(46.0) },
+                    "Keep FlowLocal up to date",
+                    "Segoe UI", px(17.0), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
+                ));
+                let ver_line = format!("Installed version: v{CURRENT_VERSION}");
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(52.0), right: inner_x + inner_w, bottom: card_top + px(74.0) },
+                    &ver_line,
+                    "Segoe UI", px(13.5), FW_MEDIUM.0 as i32, rgb(0xFF, 0xB1, 0x8C), DT_LEFT | DT_SINGLELINE,
+                ));
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(80.0), right: inner_x + inner_w, bottom: card_top + px(124.0) },
+                    "Checks GitHub Releases (kpsr01/flow_local) for newer builds. Your history, settings, Peel ASR model, and cleanup SLMs are preserved.",
+                    "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_WORDBREAK,
+                ));
+
+                let check_r = RECT {
+                    left: inner_x,
+                    top: card_top + px(138.0),
+                    right: inner_x + px(164.0),
+                    bottom: card_top + px(174.0),
+                };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    check_r, "Check for updates", true,
+                    st.hover == Some(ClickTarget::CheckForUpdates),
+                    ClickTarget::CheckForUpdates,
+                );
+                let rel_r = RECT {
+                    left: check_r.right + px(10.0),
+                    top: check_r.top,
+                    right: check_r.right + px(188.0),
+                    bottom: check_r.bottom,
+                };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    rel_r, "Open GitHub Releases", false,
+                    st.hover == Some(ClickTarget::OpenReleasePage),
+                    ClickTarget::OpenReleasePage,
+                );
+
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: check_r.bottom + px(18.0), right: inner_x + inner_w, bottom: card_top + card_h - px(16.0) },
+                    &st.update_status,
+                    "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xF2, 0xF0, 0xEC), DT_LEFT | DT_WORDBREAK,
+                ));
             }
         }
 

@@ -17,13 +17,14 @@ const TRAY_UID: u32 = 1;
 
 pub const CMD_OPEN_SETTINGS: u32 = 1001;
 pub const CMD_COPY_LAST: u32 = 1002;
-pub const CMD_TOGGLE_HANDS_FREE: u32 = 1003;
-pub const CMD_MODEL_71MB: u32 = 1004;
-pub const CMD_MODEL_46MB: u32 = 1005;
-pub const CMD_CLEANUP_SOTTO: u32 = 1006;
+pub const CMD_CHECK_UPDATES: u32 = 1003;
+pub const CMD_TOGGLE_HANDS_FREE: u32 = 1004;
+pub const CMD_MODEL_71MB: u32 = 1005;
+pub const CMD_MODEL_46MB: u32 = 1006;
 pub const CMD_CLEANUP_S1_MINI: u32 = 1007;
-pub const CMD_CLEANUP_OFF: u32 = 1008;
-pub const CMD_QUIT: u32 = 1009;
+pub const CMD_CLEANUP_SOTTO: u32 = 1008;
+pub const CMD_CLEANUP_OFF: u32 = 1009;
+pub const CMD_QUIT: u32 = 1010;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -82,6 +83,9 @@ impl TrayIcon {
 
             let copy_lbl = to_wide("Copy Last Transcript");
             let _ = AppendMenuW(menu, MF_STRING, CMD_COPY_LAST as usize, pcwstr(&copy_lbl));
+
+            let upd_lbl = to_wide("Check for Updates");
+            let _ = AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATES as usize, pcwstr(&upd_lbl));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
             let hf_flag = if settings.hands_free_enabled {
@@ -110,14 +114,6 @@ impl TrayIcon {
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
-            let cs_flag = if settings.cleanup_model == CleanupModel::Sotto350m {
-                MF_CHECKED
-            } else {
-                MF_UNCHECKED
-            };
-            let cs_lbl = to_wide("Cleanup: Sotto LFM2.5-350M");
-            let _ = AppendMenuW(menu, MF_STRING | cs_flag, CMD_CLEANUP_SOTTO as usize, pcwstr(&cs_lbl));
-
             let c1_flag = if settings.cleanup_model == CleanupModel::S1Mini {
                 MF_CHECKED
             } else {
@@ -125,6 +121,14 @@ impl TrayIcon {
             };
             let c1_lbl = to_wide("Cleanup: \"S1-mini\" by Superwhisper");
             let _ = AppendMenuW(menu, MF_STRING | c1_flag, CMD_CLEANUP_S1_MINI as usize, pcwstr(&c1_lbl));
+
+            let cs_flag = if settings.cleanup_model == CleanupModel::Sotto350m {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let cs_lbl = to_wide("Cleanup: Sotto LFM2.5-350M");
+            let _ = AppendMenuW(menu, MF_STRING | cs_flag, CMD_CLEANUP_SOTTO as usize, pcwstr(&cs_lbl));
 
             let co_flag = if settings.cleanup_model == CleanupModel::Off {
                 MF_CHECKED

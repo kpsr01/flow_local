@@ -2,9 +2,13 @@
 
 mod audio;
 mod cleanup;
+mod context;
+mod ducking;
 mod history;
 mod hotkey;
 mod insert;
+mod learner;
+mod macros;
 mod model;
 mod settings;
 mod state;
@@ -14,14 +18,18 @@ mod update;
 
 use crate::audio::AudioRecorder;
 use crate::cleanup::{CleanupEngine, CleanupOptions};
-use crate::history::{HistoryStats, HistoryStore};
+use crate::context::{ContextSnapshot, format_for_target_field};
+use crate::ducking::AudioDucker;
+use crate::history::{HistoryStats, HistoryStore, LearnedWord, ScratchpadNote};
 use crate::hotkey::{GlobalHotkey, HotkeyEvent};
-use crate::insert::{copy_to_clipboard, insert_text};
+use crate::insert::{copy_to_clipboard, insert_text, replace_last_paste, send_enter_key, undo_last_paste};
+use crate::learner::{LearnedCorrection, spawn_backspace_watcher};
+use crate::macros::{MacroMatch, apply_scratch_that, detect_spoken_send_it, try_expand_macro};
 use crate::model::PeelEngine;
 use crate::settings::{
     AppSettings, CleanupContext, CleanupModel, CleanupStructure, CleanupStyling, ModelVariant,
-    app_data_dir, cleanup_models_dir, llama_runtime_dir, load_settings, models_dir, save_settings,
-    settings_path,
+    VoiceMacro, app_data_dir, cleanup_models_dir, llama_runtime_dir, load_settings, models_dir,
+    save_settings, settings_path,
 };
 use crate::state::{DictationState, RecordingMode, RecordingStateMachine, ShortcutAction};
 use crate::target::ActiveTarget;
@@ -29,21 +37,27 @@ use crate::ui::overlay::{OverlayAction, OverlaySnapshot, OverlayWindow};
 use crate::ui::settings_window::{SettingsUiEvent, SettingsWindow};
 use crate::ui::tray::{
     CMD_CHECK_UPDATES, CMD_CLEANUP_OFF, CMD_CLEANUP_S1_MINI, CMD_CLEANUP_SOTTO, CMD_COPY_LAST,
-    CMD_MODEL_46MB, CMD_MODEL_71MB, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_HANDS_FREE, TrayIcon,
+    CMD_MODEL_46MB, CMD_MODEL_71MB, CMD_MODEL_WHISPER_MULTI, CMD_OPEN_NOTES, CMD_OPEN_SETTINGS,
+    CMD_QUIT, CMD_TOGGLE_AUTO_CONTEXT, CMD_TOGGLE_DUCKING, CMD_TOGGLE_HANDS_FREE, TrayIcon,
     WM_TRAY_ICON,
 };
 use crate::ui::{pcwstr, to_wide};
 use crate::update::{CURRENT_VERSION, RELEASES_PAGE_URL, UpdateCheckOutcome, check_for_updates};
 use std::cell::RefCell;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -60,18 +74,53 @@ const WM_SHOW_MENU: u32 = WM_APP + 12;
 const TIMER_UI_TICK: usize = 1;
 const HOST_CLASS: &str = "FlowLocalMessageHost";
 
+#[derive(Clone, Copy, Debug)]
+enum RerollKind {
+    Raw,
+    Tone(CleanupStyling),
+    List,
+}
+
+#[derive(Clone, Debug)]
+struct LastInsertion {
+    target: ActiveTarget,
+    raw_transcript: String,
+    current_text: String,
+    used_opts: CleanupOptions,
+    history_id: Option<i64>,
+}
+
 enum WorkerCmd {
     LoadEngines {
         variant: ModelVariant,
         cleanup_model: CleanupModel,
         threads: i32,
     },
+    PreviewTranscribe {
+        seq: u64,
+        samples: Vec<f32>,
+        hotwords: Vec<String>,
+    },
     Transcribe {
         samples: Vec<f32>,
         audio_ms: u64,
         hotwords: Vec<String>,
-        cleanup_opts: CleanupOptions,
+        ctx: ContextSnapshot,
         target: Option<ActiveTarget>,
+        macros_enabled: bool,
+        voice_macros: Vec<VoiceMacro>,
+        spoken_scratch_that: bool,
+        spoken_send_it: bool,
+        scratchpad_catch: bool,
+        scratchpad_md_path: Option<String>,
+    },
+    UndoLast {
+        target: ActiveTarget,
+        char_count: usize,
+    },
+    RerollLast {
+        last: LastInsertion,
+        kind: RerollKind,
     },
     Shutdown,
 }
@@ -82,6 +131,10 @@ enum AppEvent {
     ModelStatus(String),
     ModelReady(ModelVariant, CleanupModel),
     ModelError(String),
+    PreviewCaption {
+        seq: u64,
+        text: String,
+    },
     TranscriptionComplete {
         transcript: String,
         raw_transcript: String,
@@ -89,9 +142,25 @@ enum AppEvent {
         infer_ms: u64,
         target_app: String,
         inserted: bool,
+        caught_note: bool,
+        incognito: bool,
         method: &'static str,
         error: Option<String>,
+        target: Option<ActiveTarget>,
+        used_opts: CleanupOptions,
     },
+    UndoComplete {
+        ok: bool,
+    },
+    RerollComplete {
+        ok: bool,
+        new_text: String,
+        new_opts: CleanupOptions,
+        infer_ms: u64,
+        label: &'static str,
+        error: Option<String>,
+    },
+    LearnedWords(Vec<LearnedCorrection>),
     UpdateChecked(UpdateCheckOutcome),
     SettingsEvent(SettingsUiEvent),
 }
@@ -101,13 +170,22 @@ struct AppController {
     settings: AppSettings,
     state_machine: RecordingStateMachine,
     hotkey: GlobalHotkey,
+    ducker: AudioDucker,
     tray: TrayIcon,
     overlay: OverlayWindow,
     settings_window: Option<SettingsWindow>,
     history: Option<HistoryStore>,
     recorder: Option<AudioRecorder>,
     active_target: Option<ActiveTarget>,
+    active_context: Option<ContextSnapshot>,
+    active_hotwords: Vec<String>,
     recording_started_at: Option<Instant>,
+    recording_seq: Arc<AtomicU64>,
+    live_caption: String,
+    preview_in_flight: bool,
+    last_preview_at: Option<Instant>,
+    last_insertion: Option<LastInsertion>,
+    caught_note_pill: bool,
     reset_to_idle_at: Option<Instant>,
     worker_tx: Sender<WorkerCmd>,
     event_rx: Receiver<AppEvent>,
@@ -135,12 +213,14 @@ fn main() {
         let is_cleanup_only = args[pos] == "--bench-cleanup";
         let Some(input_arg) = args.get(pos + 1) else {
             eprintln!(
-                "Usage:\n  flowlocal --bench <path.wav> [--46mb|--71mb] [--cleanup s1-mini|sotto|off] [--styling ...] [--structure ...] [--context ...] [--words \"a,b\"]\n  flowlocal --bench-cleanup <text> [--cleanup s1-mini|sotto] [--styling ...] [--structure ...] [--context ...]"
+                "Usage:\n  flowlocal --bench <path.wav> [--46mb|--71mb|--whisper] [--cleanup s1-mini|sotto|off] [--styling ...] [--structure ...] [--context ...] [--words \"a,b\"]\n  flowlocal --bench-cleanup <text> [--cleanup s1-mini|sotto] [--styling ...] [--structure ...] [--context ...]"
             );
             std::process::exit(2);
         };
         let variant = if args.iter().any(|a| a == "--46mb") {
             ModelVariant::Int4_46Mb
+        } else if args.iter().any(|a| a == "--whisper") {
+            ModelVariant::WhisperBaseMulti
         } else {
             ModelVariant::Int8_71Mb
         };
@@ -318,7 +398,7 @@ fn run_bench(
         0.0
     };
 
-    println!("asr       : Peel {}", variant.label());
+    println!("asr       : {}", variant.label());
     println!("cleanup   : {}", cleanup_model.label());
     println!("threads   : {threads}");
     println!("asr_load  : {asr_load_ms} ms");
@@ -376,11 +456,12 @@ fn run_app(show_main_on_start: bool) {
         Err(_) => return,
     };
 
+    let recording_seq = Arc::new(AtomicU64::new(0));
     let (worker_tx, worker_rx) = mpsc::channel::<WorkerCmd>();
-    spawn_asr_worker(worker_rx, event_tx.clone(), wake_hwnd);
+    spawn_asr_worker(worker_rx, event_tx.clone(), wake_hwnd, Arc::clone(&recording_seq));
 
     let initial_status = format!(
-        "FlowLocal — Loading Peel {} + {}…",
+        "FlowLocal — Loading {} + {}…",
         settings.model_variant.label(),
         settings.cleanup_model.short_label()
     );
@@ -405,11 +486,8 @@ fn run_app(show_main_on_start: bool) {
         Err(_) => return,
     };
 
-    let history = HistoryStore::open(
-        &app_data_dir().join("history.db"),
-        settings.retention_days,
-    )
-    .ok();
+    let history = HistoryStore::open(&app_data_dir().join("history.db"), settings.retention_days).ok();
+    let ducker = AudioDucker::start();
 
     let _ = worker_tx.send(WorkerCmd::LoadEngines {
         variant: settings.model_variant,
@@ -422,13 +500,22 @@ fn run_app(show_main_on_start: bool) {
         settings,
         state_machine: RecordingStateMachine::new(),
         hotkey,
+        ducker,
         tray,
         overlay,
         settings_window: None,
         history,
         recorder: None,
         active_target: None,
+        active_context: None,
+        active_hotwords: Vec::new(),
         recording_started_at: None,
+        recording_seq,
+        live_caption: String::new(),
+        preview_in_flight: false,
+        last_preview_at: None,
+        last_insertion: None,
+        caught_note_pill: false,
         reset_to_idle_at: None,
         worker_tx,
         event_rx,
@@ -458,6 +545,7 @@ fn run_app(show_main_on_start: bool) {
     }
 
     if let Some(ctrl) = APP.with(|cell| cell.borrow_mut().take()) {
+        ctrl.borrow().ducker.restore();
         let _ = ctrl.borrow().worker_tx.send(WorkerCmd::Shutdown);
     }
     unsafe {
@@ -465,7 +553,12 @@ fn run_app(show_main_on_start: bool) {
     }
 }
 
-fn spawn_asr_worker(rx: Receiver<WorkerCmd>, tx: Sender<AppEvent>, wake_hwnd: isize) {
+fn spawn_asr_worker(
+    rx: Receiver<WorkerCmd>,
+    tx: Sender<AppEvent>,
+    wake_hwnd: isize,
+    recording_seq: Arc<AtomicU64>,
+) {
     thread::Builder::new()
         .name("flowlocal-asr".into())
         .spawn(move || {
@@ -531,17 +624,37 @@ fn spawn_asr_worker(rx: Receiver<WorkerCmd>, tx: Sender<AppEvent>, wake_hwnd: is
                         let _ = tx.send(AppEvent::ModelReady(variant, cleanup_model));
                         wake_ui(wake_hwnd);
                     }
+                    WorkerCmd::PreviewTranscribe {
+                        seq,
+                        samples,
+                        hotwords,
+                    } => {
+                        // Drop immediately if recording already stopped or restarted
+                        if recording_seq.load(Ordering::Relaxed) != seq {
+                            continue;
+                        }
+                        if let Some(eng) = engine.as_ref() {
+                            let text = eng.transcribe(&samples, &hotwords);
+                            if recording_seq.load(Ordering::Relaxed) == seq {
+                                let _ = tx.send(AppEvent::PreviewCaption { seq, text });
+                                wake_ui(wake_hwnd);
+                            }
+                        }
+                    }
                     WorkerCmd::Transcribe {
                         samples,
                         audio_ms,
                         hotwords,
-                        cleanup_opts,
+                        ctx,
                         target,
+                        macros_enabled,
+                        voice_macros,
+                        spoken_scratch_that,
+                        spoken_send_it,
+                        scratchpad_catch,
+                        scratchpad_md_path,
                     } => {
-                        let target_app = target
-                            .as_ref()
-                            .map(|t| t.process_name.clone())
-                            .unwrap_or_else(|| "unknown".into());
+                        let target_app = ctx.process_name.clone();
                         let Some(eng) = engine.as_ref() else {
                             let _ = tx.send(AppEvent::TranscriptionComplete {
                                 transcript: String::new(),
@@ -550,31 +663,90 @@ fn spawn_asr_worker(rx: Receiver<WorkerCmd>, tx: Sender<AppEvent>, wake_hwnd: is
                                 infer_ms: 0,
                                 target_app,
                                 inserted: false,
+                                caught_note: false,
+                                incognito: ctx.is_incognito,
                                 method: "none",
                                 error: Some("Model not loaded".into()),
+                                target,
+                                used_opts: ctx.effective_cleanup,
                             });
                             wake_ui(wake_hwnd);
                             continue;
                         };
                         let started = Instant::now();
-                        let raw_transcript = eng.transcribe(&samples, &hotwords);
-                        let mut cleanup_error: Option<String> = None;
+                        let mut raw_transcript = eng.transcribe(&samples, &hotwords);
+                        if spoken_scratch_that && !raw_transcript.is_empty() {
+                            raw_transcript = apply_scratch_that(&raw_transcript);
+                        }
 
-                        let final_transcript = if raw_transcript.is_empty() {
+                        let mut cleanup_error: Option<String> = None;
+                        let mut used_opts = ctx.effective_cleanup;
+                        let mut final_transcript = if raw_transcript.is_empty() {
                             String::new()
-                        } else if let Some(cl) = cleanup.as_ref() {
-                            match cl.clean(&raw_transcript, cleanup_opts) {
-                                Ok(cleaned) => cleaned,
-                                Err(err) => {
-                                    cleanup_error = Some(err);
-                                    raw_transcript.clone()
+                        } else {
+                            let macro_hit = if macros_enabled {
+                                try_expand_macro(
+                                    &raw_transcript,
+                                    &voice_macros,
+                                    &target_app,
+                                    ctx.workspace_dir.as_deref(),
+                                )
+                            } else {
+                                MacroMatch::None
+                            };
+
+                            match macro_hit {
+                                MacroMatch::StaticExpanded(expanded) => expanded,
+                                MacroMatch::ClipboardAsList(clip_text) => {
+                                    used_opts.structure = CleanupStructure::Lists;
+                                    if let Some(cl) = cleanup.as_ref() {
+                                        match cl.clean(&clip_text, used_opts) {
+                                            Ok(cleaned) => cleaned,
+                                            Err(err) => {
+                                                cleanup_error = Some(err);
+                                                clip_text
+                                            }
+                                        }
+                                    } else {
+                                        clip_text
+                                    }
+                                }
+                                MacroMatch::None => {
+                                    if let Some(cl) = cleanup.as_ref() {
+                                        match cl.clean(&raw_transcript, used_opts) {
+                                            Ok(cleaned) => cleaned,
+                                            Err(err) => {
+                                                cleanup_error = Some(err);
+                                                raw_transcript.clone()
+                                            }
+                                        }
+                                    } else {
+                                        raw_transcript.clone()
+                                    }
                                 }
                             }
-                        } else {
-                            raw_transcript.clone()
                         };
+
+                        if spoken_scratch_that && !final_transcript.is_empty() {
+                            final_transcript = apply_scratch_that(&final_transcript);
+                        }
+
+                        let mut should_press_enter = false;
+                        if spoken_send_it && !final_transcript.is_empty() {
+                            let (stripped, send_now) =
+                                detect_spoken_send_it(&final_transcript, ctx.can_spoken_submit);
+                            final_transcript = stripped;
+                            should_press_enter = send_now;
+                        }
+
+                        if !final_transcript.is_empty() {
+                            final_transcript = format_for_target_field(&final_transcript, &ctx);
+                        }
+
                         let infer_ms = started.elapsed().as_millis() as u64;
 
+                        // Decide between Zero-Focus Scratchpad Catch vs Direct Paste
+                        let mut caught_note = false;
                         let outcome = if final_transcript.is_empty() {
                             insert::InsertionOutcome {
                                 inserted: false,
@@ -582,8 +754,40 @@ fn spawn_asr_worker(rx: Receiver<WorkerCmd>, tx: Sender<AppEvent>, wake_hwnd: is
                                 error: cleanup_error
                                     .or_else(|| Some("No speech detected".into())),
                             }
+                        } else if scratchpad_catch && !ctx.has_editable_focus {
+                            let _ = copy_to_clipboard(&final_transcript);
+                            if !ctx.is_incognito
+                                && let Some(md_path) = scratchpad_md_path.as_deref()
+                            {
+                                let _ = append_markdown_note(md_path, &final_transcript);
+                            }
+                            caught_note = true;
+                            insert::InsertionOutcome {
+                                inserted: false,
+                                method: "scratchpad",
+                                error: None,
+                            }
                         } else {
-                            insert_text(target.as_ref(), &final_transcript)
+                            let out = insert_text(target.as_ref(), &final_transcript);
+                            if out.inserted && should_press_enter {
+                                let _ = send_enter_key();
+                                out
+                            } else if !out.inserted && scratchpad_catch {
+                                // Target couldn't accept paste — gracefully catch in Scratchpad!
+                                if !ctx.is_incognito
+                                    && let Some(md_path) = scratchpad_md_path.as_deref()
+                                {
+                                    let _ = append_markdown_note(md_path, &final_transcript);
+                                }
+                                caught_note = true;
+                                insert::InsertionOutcome {
+                                    inserted: false,
+                                    method: "scratchpad",
+                                    error: None,
+                                }
+                            } else {
+                                out
+                            }
                         };
 
                         let _ = tx.send(AppEvent::TranscriptionComplete {
@@ -593,9 +797,88 @@ fn spawn_asr_worker(rx: Receiver<WorkerCmd>, tx: Sender<AppEvent>, wake_hwnd: is
                             infer_ms,
                             target_app,
                             inserted: outcome.inserted,
+                            caught_note,
+                            incognito: ctx.is_incognito,
                             method: outcome.method,
                             error: outcome.error,
+                            target,
+                            used_opts,
                         });
+                        wake_ui(wake_hwnd);
+                    }
+                    WorkerCmd::UndoLast { target, char_count } => {
+                        let ok = undo_last_paste(&target, char_count);
+                        let _ = tx.send(AppEvent::UndoComplete { ok });
+                        wake_ui(wake_hwnd);
+                    }
+                    WorkerCmd::RerollLast { last, kind } => {
+                        let started = Instant::now();
+                        let mut new_opts = last.used_opts;
+                        let (label, result) = match kind {
+                            RerollKind::Raw => ("Raw", Ok(last.raw_transcript.clone())),
+                            RerollKind::Tone(styling) => {
+                                new_opts.styling = styling;
+                                new_opts.structure = CleanupStructure::Prose;
+                                let lbl = match styling {
+                                    CleanupStyling::Casual => "Casual",
+                                    CleanupStyling::Formal => "Formal",
+                                    _ => "Styled",
+                                };
+                                let r = if let Some(cl) = cleanup.as_ref() {
+                                    cl.clean(&last.raw_transcript, new_opts)
+                                } else {
+                                    Ok(last.raw_transcript.clone())
+                                };
+                                (lbl, r)
+                            }
+                            RerollKind::List => {
+                                new_opts.structure = CleanupStructure::Lists;
+                                let r = if let Some(cl) = cleanup.as_ref() {
+                                    cl.clean(&last.raw_transcript, new_opts)
+                                } else {
+                                    Ok(last.raw_transcript.clone())
+                                };
+                                ("List", r)
+                            }
+                        };
+
+                        match result {
+                            Ok(new_text) if !new_text.is_empty() => {
+                                let out = replace_last_paste(
+                                    &last.target,
+                                    last.current_text.chars().count(),
+                                    &new_text,
+                                );
+                                let _ = tx.send(AppEvent::RerollComplete {
+                                    ok: out.inserted,
+                                    new_text,
+                                    new_opts,
+                                    infer_ms: started.elapsed().as_millis() as u64,
+                                    label,
+                                    error: out.error,
+                                });
+                            }
+                            Ok(_) => {
+                                let _ = tx.send(AppEvent::RerollComplete {
+                                    ok: false,
+                                    new_text: String::new(),
+                                    new_opts,
+                                    infer_ms: started.elapsed().as_millis() as u64,
+                                    label,
+                                    error: Some("Re-roll produced empty output".into()),
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(AppEvent::RerollComplete {
+                                    ok: false,
+                                    new_text: String::new(),
+                                    new_opts,
+                                    infer_ms: started.elapsed().as_millis() as u64,
+                                    label,
+                                    error: Some(err),
+                                });
+                            }
+                        }
                         wake_ui(wake_hwnd);
                     }
                     WorkerCmd::Shutdown => {
@@ -608,17 +891,33 @@ fn spawn_asr_worker(rx: Receiver<WorkerCmd>, tx: Sender<AppEvent>, wake_hwnd: is
         .ok();
 }
 
+fn append_markdown_note(path_str: &str, text: &str) -> std::io::Result<()> {
+    let st = unsafe { GetLocalTime() };
+    let stamp = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute
+    );
+    let path = PathBuf::from(path_str);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "- [{stamp}] {text}")
+}
+
 impl AppController {
     fn format_ready_status(&self, variant: ModelVariant, cleanup_model: CleanupModel) -> String {
         if cleanup_model == CleanupModel::Off {
             format!(
-                "FlowLocal — Peel {} · Raw ({})",
+                "FlowLocal — {} · Raw ({})",
                 variant.label(),
                 self.settings.shortcut_label()
             )
         } else {
             format!(
-                "FlowLocal — Peel {} + {} ({})",
+                "FlowLocal — {} + {} ({})",
                 variant.label(),
                 cleanup_model.short_label(),
                 self.settings.shortcut_label()
@@ -665,6 +964,15 @@ impl AppController {
                 self.render_overlay();
                 self.refresh_settings_window();
             }
+            AppEvent::PreviewCaption { seq, text } => {
+                self.preview_in_flight = false;
+                if self.recording_seq.load(Ordering::Relaxed) == seq
+                    && matches!(self.state_machine.state(), DictationState::Recording(_))
+                {
+                    self.live_caption = text;
+                    self.render_overlay();
+                }
+            }
             AppEvent::TranscriptionComplete {
                 transcript,
                 raw_transcript,
@@ -672,24 +980,74 @@ impl AppController {
                 infer_ms,
                 target_app,
                 inserted,
+                caught_note,
+                incognito,
                 method,
                 error,
+                target,
+                used_opts,
             } => {
-                if let Some(hist) = &self.history {
-                    let _ = hist.record(
-                        &transcript,
-                        &raw_transcript,
-                        audio_ms,
-                        infer_ms,
-                        &target_app,
-                        method,
-                        error.as_deref(),
-                    );
+                let mut history_id = None;
+                if !incognito
+                    && let Some(hist) = &self.history
+                {
+                    history_id = hist
+                        .record(
+                            &transcript,
+                            &raw_transcript,
+                            audio_ms,
+                            infer_ms,
+                            &target_app,
+                            method,
+                            error.as_deref(),
+                        )
+                        .ok();
+                    if caught_note && !transcript.is_empty() {
+                        let _ = hist.add_note(&transcript, &target_app);
+                    }
                 }
-                if inserted {
-                    self.state_machine
-                        .set_state(DictationState::Done(format!("Completed · {infer_ms} ms")));
-                    self.reset_to_idle_at = Some(Instant::now() + Duration::from_millis(1400));
+
+                self.last_insertion = None;
+                self.caught_note_pill = false;
+
+                if caught_note {
+                    self.caught_note_pill = true;
+                    let msg = if incognito {
+                        "Incognito · Copied".to_string()
+                    } else {
+                        "Caught to Scratchpad".to_string()
+                    };
+                    self.state_machine.set_state(DictationState::Done(msg));
+                    self.reset_to_idle_at = Some(Instant::now() + Duration::from_secs(5));
+                } else if inserted {
+                    if let Some(tgt) = target
+                        && !raw_transcript.is_empty()
+                    {
+                        self.last_insertion = Some(LastInsertion {
+                            target: tgt,
+                            raw_transcript,
+                            current_text: transcript.clone(),
+                            used_opts,
+                            history_id,
+                        });
+                    }
+                    // Start zero-effort backspace self-learning watcher (non-incognito)
+                    if !incognito && self.settings.self_learning_enabled {
+                        let tx_learn = self.event_tx.clone();
+                        let wake_hwnd = self.host_hwnd.0 as isize;
+                        spawn_backspace_watcher(transcript, move |corrections| {
+                            let _ = tx_learn.send(AppEvent::LearnedWords(corrections));
+                            wake_ui(wake_hwnd);
+                        });
+                    }
+
+                    let msg = if incognito {
+                        format!("Priv · {infer_ms} ms")
+                    } else {
+                        format!("{infer_ms} ms")
+                    };
+                    self.state_machine.set_state(DictationState::Done(msg));
+                    self.reset_to_idle_at = Some(Instant::now() + Duration::from_secs(6));
                 } else if let Some(err) = error {
                     self.state_machine.set_state(DictationState::Error(err));
                     self.reset_to_idle_at = Some(Instant::now() + Duration::from_millis(3200));
@@ -697,6 +1055,66 @@ impl AppController {
                     self.state_machine.set_state(DictationState::Idle);
                 }
                 self.render_overlay();
+                self.refresh_settings_window();
+            }
+            AppEvent::UndoComplete { ok } => {
+                self.last_insertion = None;
+                let msg = if ok {
+                    "Undid last paste".into()
+                } else {
+                    "Could not undo".into()
+                };
+                self.state_machine.set_state(DictationState::Done(msg));
+                self.reset_to_idle_at = Some(Instant::now() + Duration::from_millis(1600));
+                self.render_overlay();
+            }
+            AppEvent::RerollComplete {
+                ok,
+                new_text,
+                new_opts,
+                infer_ms,
+                label,
+                error,
+            } => {
+                if ok {
+                    if let Some(last) = self.last_insertion.as_mut() {
+                        last.current_text = new_text.clone();
+                        last.used_opts = new_opts;
+                        if let Some(hid) = last.history_id
+                            && let Some(hist) = &self.history
+                        {
+                            let _ = hist.update_transcript(hid, &new_text);
+                        }
+                    }
+                    self.state_machine
+                        .set_state(DictationState::Done(format!("{label} · {infer_ms} ms")));
+                    self.reset_to_idle_at = Some(Instant::now() + Duration::from_secs(6));
+                } else {
+                    self.last_insertion = None;
+                    self.state_machine.set_state(DictationState::Error(
+                        error.unwrap_or_else(|| "Re-roll failed".into()),
+                    ));
+                    self.reset_to_idle_at = Some(Instant::now() + Duration::from_millis(2800));
+                }
+                self.render_overlay();
+                self.refresh_settings_window();
+            }
+            AppEvent::LearnedWords(corrections) => {
+                if let Some(hist) = &self.history {
+                    for c in &corrections {
+                        let _ = hist.upsert_learned_word(&c.to_word, &c.from_word);
+                    }
+                }
+                if let Some(first) = corrections.first()
+                    && matches!(self.state_machine.state(), DictationState::Idle)
+                {
+                    self.last_insertion = None;
+                    self.caught_note_pill = false;
+                    self.state_machine
+                        .set_state(DictationState::Done(format!("Learned: {}", first.to_word)));
+                    self.reset_to_idle_at = Some(Instant::now() + Duration::from_millis(2400));
+                    self.render_overlay();
+                }
                 self.refresh_settings_window();
             }
             AppEvent::UpdateChecked(outcome) => {
@@ -743,6 +1161,24 @@ impl AppController {
                     }
                     self.refresh_settings_window();
                 }
+                SettingsUiEvent::DeleteNote(id) => {
+                    if let Some(hist) = &self.history {
+                        let _ = hist.delete_note(id);
+                    }
+                    self.refresh_settings_window();
+                }
+                SettingsUiEvent::ClearNotes => {
+                    if let Some(hist) = &self.history {
+                        let _ = hist.clear_notes();
+                    }
+                    self.refresh_settings_window();
+                }
+                SettingsUiEvent::ClearLearnedWords => {
+                    if let Some(hist) = &self.history {
+                        let _ = hist.clear_learned_words();
+                    }
+                    self.refresh_settings_window();
+                }
                 SettingsUiEvent::CheckForUpdates => self.start_update_check(),
             },
         }
@@ -781,7 +1217,12 @@ impl AppController {
                 }
             }
             OverlayAction::StartRecording => {
-                if self.model_ready && matches!(self.state_machine.state(), DictationState::Idle) {
+                if self.model_ready
+                    && matches!(
+                        self.state_machine.state(),
+                        DictationState::Idle | DictationState::Done(_) | DictationState::Error(_)
+                    )
+                {
                     self.state_machine
                         .set_state(DictationState::Recording(RecordingMode::HandsFree));
                     self.start_recording_now();
@@ -798,9 +1239,35 @@ impl AppController {
                     self.cancel_recording();
                 }
             }
+            OverlayAction::UndoLastPaste => {
+                if let Some(last) = self.last_insertion.take() {
+                    self.reset_to_idle_at = None;
+                    self.state_machine.set_state(DictationState::Transcribing);
+                    let _ = self.worker_tx.send(WorkerCmd::UndoLast {
+                        target: last.target,
+                        char_count: last.current_text.chars().count(),
+                    });
+                    self.render_overlay();
+                }
+            }
+            OverlayAction::RerollRaw => self.trigger_reroll(RerollKind::Raw),
+            OverlayAction::RerollTone => {
+                let next_tone = match self.last_insertion.as_ref().map(|l| l.used_opts.styling) {
+                    Some(CleanupStyling::Casual) => CleanupStyling::Formal,
+                    _ => CleanupStyling::Casual,
+                };
+                self.trigger_reroll(RerollKind::Tone(next_tone));
+            }
+            OverlayAction::RerollList => self.trigger_reroll(RerollKind::List),
             OverlayAction::OpenApp => unsafe {
                 let _ = PostMessageW(self.host_hwnd, WM_SHOW_MAIN, WPARAM(0), LPARAM(0));
             },
+            OverlayAction::OpenNotes => {
+                self.open_settings_window();
+                if let Some(win) = self.settings_window.as_mut() {
+                    win.navigate_to_notes();
+                }
+            }
             OverlayAction::ExitApp => unsafe {
                 PostQuitMessage(0);
             },
@@ -808,6 +1275,16 @@ impl AppController {
                 let _ = PostMessageW(self.host_hwnd, WM_SHOW_MENU, WPARAM(0), LPARAM(0));
             },
         }
+    }
+
+    fn trigger_reroll(&mut self, kind: RerollKind) {
+        let Some(last) = self.last_insertion.clone() else {
+            return;
+        };
+        self.reset_to_idle_at = None;
+        self.state_machine.set_state(DictationState::Transcribing);
+        let _ = self.worker_tx.send(WorkerCmd::RerollLast { last, kind });
+        self.render_overlay();
     }
 
     fn handle_hotkey(&mut self, hk: HotkeyEvent) {
@@ -832,16 +1309,47 @@ impl AppController {
         }
     }
 
+    fn build_merged_hotwords(&self, ctx: &ContextSnapshot) -> Vec<String> {
+        let mut merged = self.settings.hotwords.clone();
+        if let Some(hist) = &self.history
+            && let Ok(learned) = hist.learned_words(30)
+        {
+            for lw in learned {
+                merged.push(lw.term);
+            }
+        }
+        merged.extend(ctx.dynamic_hotwords.iter().cloned());
+        merged
+    }
+
     fn start_recording_now(&mut self) {
         let now = Instant::now();
         self.reset_to_idle_at = None;
-        self.active_target = ActiveTarget::capture();
+        self.last_insertion = None;
+        self.caught_note_pill = false;
+        self.live_caption.clear();
+        self.preview_in_flight = false;
+        self.last_preview_at = Some(now);
+        self.recording_seq.fetch_add(1, Ordering::Relaxed);
+
+        let target = ActiveTarget::capture();
+        let ctx = ContextSnapshot::capture(target.as_ref(), &self.settings);
+        let merged_hotwords = self.build_merged_hotwords(&ctx);
+        self.active_target = target;
+        self.active_context = Some(ctx);
+        self.active_hotwords = merged_hotwords;
+
+        if self.settings.audio_ducking_enabled {
+            self.ducker.duck(self.settings.audio_duck_percent);
+        }
+
         match AudioRecorder::start(self.settings.microphone.as_deref()) {
             Ok(rec) => {
                 self.recorder = Some(rec);
                 self.recording_started_at = Some(now);
             }
             Err(err) => {
+                self.ducker.restore();
                 self.state_machine.set_state(DictationState::Error(err));
                 self.reset_to_idle_at = Some(now + Duration::from_millis(2500));
             }
@@ -850,21 +1358,33 @@ impl AppController {
     }
 
     fn stop_and_transcribe(&mut self) {
+        self.ducker.restore();
         self.recording_started_at = None;
+        self.recording_seq.fetch_add(1, Ordering::Relaxed);
+        self.live_caption.clear();
+        self.preview_in_flight = false;
+
         let target = self.active_target.take();
+        let ctx = self
+            .active_context
+            .take()
+            .unwrap_or_else(|| ContextSnapshot::capture(target.as_ref(), &self.settings));
+        let hotwords = std::mem::take(&mut self.active_hotwords);
+
         if let Some(rec) = self.recorder.take() {
             let (samples, audio_ms) = rec.stop();
-            let cleanup_opts = CleanupOptions {
-                styling: self.settings.cleanup_styling,
-                structure: self.settings.cleanup_structure,
-                context: self.settings.cleanup_context,
-            };
             let _ = self.worker_tx.send(WorkerCmd::Transcribe {
                 samples,
                 audio_ms,
-                hotwords: self.settings.hotwords.clone(),
-                cleanup_opts,
+                hotwords,
+                ctx,
                 target,
+                macros_enabled: self.settings.macros_enabled,
+                voice_macros: self.settings.voice_macros.clone(),
+                spoken_scratch_that: self.settings.spoken_scratch_that_enabled,
+                spoken_send_it: self.settings.spoken_send_it_enabled,
+                scratchpad_catch: self.settings.scratchpad_catch_enabled,
+                scratchpad_md_path: self.settings.scratchpad_markdown_path.clone(),
             });
         } else {
             self.state_machine.set_state(DictationState::Idle);
@@ -873,8 +1393,14 @@ impl AppController {
     }
 
     fn cancel_recording(&mut self) {
+        self.ducker.restore();
         self.recording_started_at = None;
+        self.recording_seq.fetch_add(1, Ordering::Relaxed);
+        self.live_caption.clear();
+        self.preview_in_flight = false;
         self.active_target = None;
+        self.active_context = None;
+        self.active_hotwords.clear();
         if let Some(rec) = self.recorder.take() {
             let _ = rec.stop();
         }
@@ -884,14 +1410,22 @@ impl AppController {
     fn handle_menu_command(&mut self, cmd: u32) {
         match cmd {
             CMD_OPEN_SETTINGS => self.open_settings_window(),
+            CMD_OPEN_NOTES => {
+                self.open_settings_window();
+                if let Some(win) = self.settings_window.as_mut() {
+                    win.navigate_to_notes();
+                }
+            }
             CMD_COPY_LAST => {
                 if let Some(hist) = &self.history
                     && let Ok(Some(last)) = hist.latest_transcript()
                 {
                     let _ = copy_to_clipboard(&last);
+                    self.last_insertion = None;
+                    self.caught_note_pill = false;
                     self.state_machine
                         .set_state(DictationState::Done("Copied last".into()));
-                    self.reset_to_idle_at = Some(Instant::now() + Duration::from_millis(1200));
+                    self.reset_to_idle_at = Some(Instant::now() + Duration::from_millis(1400));
                     self.render_overlay();
                 }
             }
@@ -907,6 +1441,16 @@ impl AppController {
                 updated.hands_free_enabled = !updated.hands_free_enabled;
                 self.apply_settings(updated);
             }
+            CMD_TOGGLE_DUCKING => {
+                let mut updated = self.settings.clone();
+                updated.audio_ducking_enabled = !updated.audio_ducking_enabled;
+                self.apply_settings(updated);
+            }
+            CMD_TOGGLE_AUTO_CONTEXT => {
+                let mut updated = self.settings.clone();
+                updated.auto_context_enabled = !updated.auto_context_enabled;
+                self.apply_settings(updated);
+            }
             CMD_MODEL_71MB => {
                 let mut updated = self.settings.clone();
                 updated.model_variant = ModelVariant::Int8_71Mb;
@@ -915,6 +1459,11 @@ impl AppController {
             CMD_MODEL_46MB => {
                 let mut updated = self.settings.clone();
                 updated.model_variant = ModelVariant::Int4_46Mb;
+                self.apply_settings(updated);
+            }
+            CMD_MODEL_WHISPER_MULTI => {
+                let mut updated = self.settings.clone();
+                updated.model_variant = ModelVariant::WhisperBaseMulti;
                 self.apply_settings(updated);
             }
             CMD_CLEANUP_S1_MINI => {
@@ -971,7 +1520,14 @@ impl AppController {
         self.refresh_settings_window();
     }
 
-    fn collect_history_and_stats(&self) -> (Vec<crate::history::HistoryEntry>, HistoryStats) {
+    fn collect_store_data(
+        &self,
+    ) -> (
+        Vec<crate::history::HistoryEntry>,
+        HistoryStats,
+        Vec<ScratchpadNote>,
+        Vec<LearnedWord>,
+    ) {
         let entries = self
             .history
             .as_ref()
@@ -982,11 +1538,21 @@ impl AppController {
             .as_ref()
             .and_then(|h| h.stats().ok())
             .unwrap_or_default();
-        (entries, stats)
+        let notes = self
+            .history
+            .as_ref()
+            .and_then(|h| h.recent_notes(100).ok())
+            .unwrap_or_default();
+        let learned = self
+            .history
+            .as_ref()
+            .and_then(|h| h.learned_words(60).ok())
+            .unwrap_or_default();
+        (entries, stats, notes, learned)
     }
 
     fn open_settings_window(&mut self) {
-        let (entries, stats) = self.collect_history_and_stats();
+        let (entries, stats, notes, learned) = self.collect_store_data();
         let tx = self.event_tx.clone();
         let wake_hwnd = self.host_hwnd.0 as isize;
         SettingsWindow::show_or_focus(
@@ -994,6 +1560,8 @@ impl AppController {
             &self.settings,
             &entries,
             stats,
+            &notes,
+            &learned,
             &self.status_line,
             &self.update_status,
             &self.update_url,
@@ -1008,12 +1576,14 @@ impl AppController {
         if self.settings_window.is_none() {
             return;
         }
-        let (entries, stats) = self.collect_history_and_stats();
+        let (entries, stats, notes, learned) = self.collect_store_data();
         if let Some(win) = self.settings_window.as_mut() {
             win.refresh(
                 &self.settings,
                 &entries,
                 stats,
+                &notes,
+                &learned,
                 &self.status_line,
                 &self.update_status,
                 &self.update_url,
@@ -1023,19 +1593,55 @@ impl AppController {
 
     fn on_timer_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
-        if let Some(until) = self.reset_to_idle_at
-            && Instant::now() >= until
-        {
-            self.reset_to_idle_at = None;
-            if matches!(
-                self.state_machine.state(),
-                DictationState::Done(_) | DictationState::Error(_)
-            ) {
-                self.state_machine.set_state(DictationState::Idle);
-                self.render_overlay();
-                return;
+
+        // Pause post-paste pill auto-dismiss while hovering over its action buttons
+        if let Some(until) = self.reset_to_idle_at {
+            let hover_pause = self.overlay.is_hovered()
+                && matches!(self.state_machine.state(), DictationState::Done(_))
+                && (self.last_insertion.is_some() || self.caught_note_pill);
+            if hover_pause {
+                self.reset_to_idle_at = Some(Instant::now() + Duration::from_secs(2));
+            } else if Instant::now() >= until {
+                self.reset_to_idle_at = None;
+                self.last_insertion = None;
+                self.caught_note_pill = false;
+                if matches!(
+                    self.state_machine.state(),
+                    DictationState::Done(_) | DictationState::Error(_)
+                ) {
+                    self.state_machine.set_state(DictationState::Idle);
+                    self.render_overlay();
+                    return;
+                }
             }
         }
+
+        // Trigger periodic live caption previews while speaking (Peel is ~150 ms on CPU)
+        if matches!(self.state_machine.state(), DictationState::Recording(_))
+            && self.settings.live_captions_enabled
+            && !self.settings.model_variant.is_multilingual()
+            && !self.preview_in_flight
+            && let Some(started) = self.recording_started_at
+            && started.elapsed() >= Duration::from_millis(1200)
+            && self
+                .last_preview_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(1350))
+            && let Some(rec) = self.recorder.as_ref()
+            && rec.peak_rms() >= 0.002
+        {
+            let snap_samples = rec.snapshot_16k(8);
+            if snap_samples.len() >= model::SAMPLE_RATE as usize {
+                self.preview_in_flight = true;
+                self.last_preview_at = Some(Instant::now());
+                let seq = self.recording_seq.load(Ordering::Relaxed);
+                let _ = self.worker_tx.send(WorkerCmd::PreviewTranscribe {
+                    seq,
+                    samples: snap_samples,
+                    hotwords: self.active_hotwords.clone(),
+                });
+            }
+        }
+
         if matches!(
             self.state_machine.state(),
             DictationState::Recording(_) | DictationState::Transcribing
@@ -1046,15 +1652,43 @@ impl AppController {
 
     fn render_overlay(&mut self) {
         let audio_level = self.recorder.as_ref().map(|r| r.level()).unwrap_or(0.0);
-        let elapsed_secs = self
+        let elapsed_ms = self
             .recording_started_at
-            .map(|t| t.elapsed().as_secs())
+            .map(|t| t.elapsed().as_millis() as u64)
             .unwrap_or(0);
+        let elapsed_secs = elapsed_ms / 1000;
+        let mic_silent = matches!(self.state_machine.state(), DictationState::Recording(_))
+            && elapsed_ms >= 1500
+            && self
+                .recorder
+                .as_ref()
+                .is_some_and(|r| r.peak_rms() < 0.0018);
+        let mic_clipping = matches!(self.state_machine.state(), DictationState::Recording(_))
+            && self.recorder.as_ref().is_some_and(|r| r.is_clipping());
+        let incognito = self
+            .active_context
+            .as_ref()
+            .is_some_and(|c| c.is_incognito);
+
+        let reroll_tone_label = match self.last_insertion.as_ref().map(|l| l.used_opts.styling) {
+            Some(CleanupStyling::Casual) => "Formal",
+            _ => "Casual",
+        };
+
         let snap = OverlaySnapshot {
             state: self.state_machine.state().clone(),
             audio_level,
             elapsed_secs,
             tick: self.tick,
+            live_caption: self.live_caption.clone(),
+            mic_silent,
+            mic_clipping,
+            incognito,
+            can_reroll: self.last_insertion.is_some()
+                && matches!(self.state_machine.state(), DictationState::Done(_)),
+            reroll_tone_label,
+            caught_note: self.caught_note_pill
+                && matches!(self.state_machine.state(), DictationState::Done(_)),
         };
         self.overlay.render(&snap);
     }
@@ -1151,7 +1785,6 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         WM_SHOW_MENU => {
-            // Snapshot immutable state, drop borrow BEFORE running TrackPopupMenu's modal loop!
             let snapshot = APP.with(|cell| {
                 cell.borrow().as_ref().and_then(|ctrl| {
                     ctrl.try_borrow()

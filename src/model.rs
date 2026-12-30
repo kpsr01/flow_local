@@ -1,12 +1,17 @@
 use crate::settings::ModelVariant;
-use sherpa_onnx::{OfflineModelConfig, OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig};
+use sherpa_onnx::{
+    OfflineModelConfig, OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig,
+    OfflineWhisperModelConfig,
+};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use windows::Win32::Storage::FileSystem::GetShortPathNameW;
 
 pub const SAMPLE_RATE: i32 = 16_000;
-const HF_BASE_URL: &str = "https://huggingface.co/BananaPeelLabs/peel-listen-1/resolve/main";
+const PEEL_HF_BASE_URL: &str = "https://huggingface.co/BananaPeelLabs/peel-listen-1/resolve/main";
+const WHISPER_BASE_HF_URL: &str =
+    "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main";
 const MIN_SILENCE_RMS: f32 = 0.0015;
 
 pub struct PeelEngine {
@@ -26,44 +31,82 @@ impl PeelEngine {
         F: FnMut(&str),
     {
         ensure_model_files(models_root, variant, &mut on_status)?;
-        on_status(&format!("Loading Peel {}…", variant.label()));
+        on_status(&format!("Loading {}…", variant.label()));
 
         let root_str = windows_ascii_path(models_root)?;
         let dir = variant.folder_name();
-        let encoder = format!("{root_str}/{dir}/encoder.int8.onnx");
-        let decoder = format!("{root_str}/{dir}/decoder.int8.onnx");
-        let joiner = format!("{root_str}/{dir}/joiner.int8.onnx");
-        let tokens = format!("{root_str}/{dir}/tokens.txt");
-        let bpe_vocab = format!("{root_str}/bpe.vocab");
-        let low_mem_cfg = format!("{root_str}/low-memory.cfg");
 
-        let build_config = |provider: String| {
-            let mut config = OfflineRecognizerConfig::default();
-            config.feat_config.sample_rate = SAMPLE_RATE;
-            config.feat_config.feature_dim = 80;
-            config.model_config = OfflineModelConfig {
-                transducer: OfflineTransducerModelConfig {
-                    encoder: Some(encoder.clone()),
-                    decoder: Some(decoder.clone()),
-                    joiner: Some(joiner.clone()),
-                },
-                tokens: Some(tokens.clone()),
-                num_threads: threads,
-                provider: Some(provider),
-                model_type: Some("transducer".into()),
-                modeling_unit: Some("bpe".into()),
-                bpe_vocab: Some(bpe_vocab.clone()),
-                ..Default::default()
-            };
-            config.decoding_method = Some("modified_beam_search".into());
-            config.max_active_paths = 4;
-            config.hotwords_score = 1.0;
-            config
+        let recognizer = match variant {
+            ModelVariant::Int8_71Mb | ModelVariant::Int4_46Mb => {
+                let encoder = format!("{root_str}/{dir}/encoder.int8.onnx");
+                let decoder = format!("{root_str}/{dir}/decoder.int8.onnx");
+                let joiner = format!("{root_str}/{dir}/joiner.int8.onnx");
+                let tokens = format!("{root_str}/{dir}/tokens.txt");
+                let bpe_vocab = format!("{root_str}/bpe.vocab");
+                let low_mem_cfg = format!("{root_str}/low-memory.cfg");
+
+                let build_config = |provider: String| {
+                    let mut config = OfflineRecognizerConfig::default();
+                    config.feat_config.sample_rate = SAMPLE_RATE;
+                    config.feat_config.feature_dim = 80;
+                    config.model_config = OfflineModelConfig {
+                        transducer: OfflineTransducerModelConfig {
+                            encoder: Some(encoder.clone()),
+                            decoder: Some(decoder.clone()),
+                            joiner: Some(joiner.clone()),
+                        },
+                        tokens: Some(tokens.clone()),
+                        num_threads: threads,
+                        provider: Some(provider),
+                        model_type: Some("transducer".into()),
+                        modeling_unit: Some("bpe".into()),
+                        bpe_vocab: Some(bpe_vocab.clone()),
+                        ..Default::default()
+                    };
+                    config.decoding_method = Some("modified_beam_search".into());
+                    config.max_active_paths = 4;
+                    config.hotwords_score = 1.0;
+                    config
+                };
+
+                OfflineRecognizer::create(&build_config(format!("cpu:{low_mem_cfg}")))
+                    .or_else(|| OfflineRecognizer::create(&build_config("cpu".into())))
+                    .ok_or_else(|| {
+                        "Failed to initialize sherpa-onnx OfflineRecognizer for Peel Listen 1"
+                            .to_string()
+                    })?
+            }
+            ModelVariant::WhisperBaseMulti => {
+                let encoder = format!("{root_str}/{dir}/base-encoder.int8.onnx");
+                let decoder = format!("{root_str}/{dir}/base-decoder.int8.onnx");
+                let tokens = format!("{root_str}/{dir}/base-tokens.txt");
+
+                let mut config = OfflineRecognizerConfig::default();
+                config.feat_config.sample_rate = SAMPLE_RATE;
+                config.feat_config.feature_dim = 80;
+                config.model_config = OfflineModelConfig {
+                    whisper: OfflineWhisperModelConfig {
+                        encoder: Some(encoder),
+                        decoder: Some(decoder),
+                        language: Some(String::new()), // auto-detect across 99 languages / Hinglish
+                        task: Some("transcribe".into()),
+                        tail_paddings: -1,
+                        enable_token_timestamps: false,
+                        enable_segment_timestamps: false,
+                    },
+                    tokens: Some(tokens),
+                    num_threads: threads,
+                    provider: Some("cpu".into()),
+                    ..Default::default()
+                };
+                config.decoding_method = Some("greedy_search".into());
+
+                OfflineRecognizer::create(&config).ok_or_else(|| {
+                    "Failed to initialize sherpa-onnx OfflineRecognizer for Whisper Base Multilingual"
+                        .to_string()
+                })?
+            }
         };
-
-        let recognizer = OfflineRecognizer::create(&build_config(format!("cpu:{low_mem_cfg}")))
-            .or_else(|| OfflineRecognizer::create(&build_config("cpu".into())))
-            .ok_or_else(|| "Failed to initialize sherpa-onnx OfflineRecognizer for Peel Listen 1".to_string())?;
 
         Ok(Self {
             recognizer,
@@ -86,7 +129,11 @@ impl PeelEngine {
             return String::new();
         }
 
-        let formatted_hotwords = format_hotwords(hotwords);
+        let formatted_hotwords = if self.variant.is_multilingual() {
+            String::new()
+        } else {
+            format_hotwords(hotwords)
+        };
         let mut parts_text = Vec::new();
         for piece in split_pieces(samples, SAMPLE_RATE as usize) {
             let mut padded = piece.to_vec();
@@ -104,7 +151,11 @@ impl PeelEngine {
             stream.accept_waveform(SAMPLE_RATE, &padded);
             self.recognizer.decode(&stream);
             if let Some(result) = stream.get_result() {
-                let decoded = decode_peel_tokens(&result.text);
+                let decoded = if self.variant.is_multilingual() {
+                    result.text.trim().to_string()
+                } else {
+                    decode_peel_tokens(&result.text)
+                };
                 if !decoded.is_empty() {
                     parts_text.push(decoded);
                 }
@@ -119,16 +170,59 @@ where
     F: FnMut(&str),
 {
     let dir = variant.folder_name();
-    let files = [
-        (format!("{dir}/encoder.int8.onnx"), 1_000_000u64),
-        (format!("{dir}/decoder.int8.onnx"), 100_000u64),
-        (format!("{dir}/joiner.int8.onnx"), 50_000u64),
-        (format!("{dir}/tokens.txt"), 100u64),
-        ("bpe.vocab".to_string(), 100u64),
-        ("low-memory.cfg".to_string(), 10u64),
-    ];
+    let files: Vec<(String, String, u64)> = match variant {
+        ModelVariant::Int8_71Mb | ModelVariant::Int4_46Mb => vec![
+            (
+                format!("{dir}/encoder.int8.onnx"),
+                format!("{PEEL_HF_BASE_URL}/{dir}/encoder.int8.onnx"),
+                1_000_000u64,
+            ),
+            (
+                format!("{dir}/decoder.int8.onnx"),
+                format!("{PEEL_HF_BASE_URL}/{dir}/decoder.int8.onnx"),
+                100_000u64,
+            ),
+            (
+                format!("{dir}/joiner.int8.onnx"),
+                format!("{PEEL_HF_BASE_URL}/{dir}/joiner.int8.onnx"),
+                50_000u64,
+            ),
+            (
+                format!("{dir}/tokens.txt"),
+                format!("{PEEL_HF_BASE_URL}/{dir}/tokens.txt"),
+                100u64,
+            ),
+            (
+                "bpe.vocab".to_string(),
+                format!("{PEEL_HF_BASE_URL}/bpe.vocab"),
+                100u64,
+            ),
+            (
+                "low-memory.cfg".to_string(),
+                format!("{PEEL_HF_BASE_URL}/low-memory.cfg"),
+                10u64,
+            ),
+        ],
+        ModelVariant::WhisperBaseMulti => vec![
+            (
+                format!("{dir}/base-encoder.int8.onnx"),
+                format!("{WHISPER_BASE_HF_URL}/base-encoder.int8.onnx"),
+                15_000_000u64,
+            ),
+            (
+                format!("{dir}/base-decoder.int8.onnx"),
+                format!("{WHISPER_BASE_HF_URL}/base-decoder.int8.onnx"),
+                80_000_000u64,
+            ),
+            (
+                format!("{dir}/base-tokens.txt"),
+                format!("{WHISPER_BASE_HF_URL}/base-tokens.txt"),
+                100_000u64,
+            ),
+        ],
+    };
 
-    for (rel, min_bytes) in &files {
+    for (rel, url, min_bytes) in &files {
         let dest = root.join(rel.replace('/', "\\"));
         let already_present = fs::metadata(&dest)
             .map(|m| m.len() >= *min_bytes)
@@ -136,9 +230,8 @@ where
         if already_present {
             continue;
         }
-        let url = format!("{HF_BASE_URL}/{rel}");
         on_status(&format!("Downloading {rel}…"));
-        download_file(&url, &dest, |done, total| {
+        download_file(url, &dest, |done, total| {
             if let Some(total) = total
                 && total > 0
             {
@@ -238,7 +331,7 @@ fn rms(samples: &[f32]) -> f32 {
 }
 
 /// Split audio longer than 25 s at the quietest 200 ms window in [15 s, 25 s],
-/// matching Peel Listen 1's 30-second window constraint.
+/// matching Peel Listen 1's and Whisper's 30-second window constraint.
 pub fn split_pieces(mut audio: &[f32], rate: usize) -> Vec<&[f32]> {
     let shortest = 15 * rate;
     let longest = 25 * rate;
@@ -388,7 +481,6 @@ mod tests {
     fn splits_long_audio_at_quietest_point() {
         let rate = 1000;
         let mut audio = vec![0.5f32; 30 * rate];
-        // Insert a quiet valley around 18s..19s
         for s in &mut audio[18 * rate..19 * rate] {
             *s = 0.0;
         }

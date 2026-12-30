@@ -11,6 +11,8 @@ pub enum ModelVariant {
     Int8_71Mb,
     #[serde(rename = "46mb")]
     Int4_46Mb,
+    #[serde(rename = "whisper-base-multi")]
+    WhisperBaseMulti,
 }
 
 impl Default for ModelVariant {
@@ -24,14 +26,20 @@ impl ModelVariant {
         match self {
             Self::Int8_71Mb => "71mb",
             Self::Int4_46Mb => "46mb",
+            Self::WhisperBaseMulti => "whisper-base-multi",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Int8_71Mb => "71 MB (INT8)",
-            Self::Int4_46Mb => "46 MB (INT4)",
+            Self::Int8_71Mb => "Peel 71 MB (EN)",
+            Self::Int4_46Mb => "Peel 46 MB (EN)",
+            Self::WhisperBaseMulti => "Whisper Base (99 langs)",
         }
+    }
+
+    pub fn is_multilingual(self) -> bool {
+        matches!(self, Self::WhisperBaseMulti)
     }
 }
 
@@ -51,7 +59,7 @@ impl CleanupModel {
         match self {
             Self::Sotto350m => "Sotto LFM2.5-350M",
             Self::S1Mini => "S1-mini by Superwhisper",
-            Self::Off => "Off (Raw Peel)",
+            Self::Off => "Off (Raw ASR)",
         }
     }
 
@@ -142,6 +150,12 @@ impl CleanupContext {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VoiceMacro {
+    pub trigger: String,
+    pub expansion: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -159,6 +173,22 @@ pub struct AppSettings {
     pub microphone: Option<String>,
     pub overlay_left: Option<i32>,
     pub overlay_top: Option<i32>,
+
+    // v3.0 Smart Features
+    pub auto_context_enabled: bool,
+    pub workspace_hotwords_enabled: bool,
+    pub clipboard_context_enabled: bool,
+    pub audio_ducking_enabled: bool,
+    pub audio_duck_percent: u8,
+    pub live_captions_enabled: bool,
+    pub scratchpad_catch_enabled: bool,
+    pub scratchpad_markdown_path: Option<String>,
+    pub self_learning_enabled: bool,
+    pub auto_incognito_enabled: bool,
+    pub spoken_scratch_that_enabled: bool,
+    pub spoken_send_it_enabled: bool,
+    pub macros_enabled: bool,
+    pub voice_macros: Vec<VoiceMacro>,
 }
 
 impl Default for AppSettings {
@@ -178,8 +208,48 @@ impl Default for AppSettings {
             microphone: None,
             overlay_left: None,
             overlay_top: None,
+
+            auto_context_enabled: true,
+            workspace_hotwords_enabled: true,
+            clipboard_context_enabled: true,
+            audio_ducking_enabled: true,
+            audio_duck_percent: 15,
+            live_captions_enabled: true,
+            scratchpad_catch_enabled: true,
+            scratchpad_markdown_path: None,
+            self_learning_enabled: true,
+            auto_incognito_enabled: true,
+            spoken_scratch_that_enabled: false,
+            spoken_send_it_enabled: false,
+            macros_enabled: true,
+            voice_macros: default_voice_macros(),
         }
     }
+}
+
+pub fn default_voice_macros() -> Vec<VoiceMacro> {
+    vec![
+        VoiceMacro {
+            trigger: "insert today's date".into(),
+            expansion: "{{date}}".into(),
+        },
+        VoiceMacro {
+            trigger: "insert current time".into(),
+            expansion: "{{time}}".into(),
+        },
+        VoiceMacro {
+            trigger: "insert git branch".into(),
+            expansion: "{{git_branch}}".into(),
+        },
+        VoiceMacro {
+            trigger: "insert last commit".into(),
+            expansion: "{{git_commit}}".into(),
+        },
+        VoiceMacro {
+            trigger: "paste clipboard as list".into(),
+            expansion: "{{clipboard_list}}".into(),
+        },
+    ]
 }
 
 fn default_threads() -> i32 {
@@ -209,6 +279,7 @@ impl AppSettings {
             self.retention_days = 30;
         }
         self.threads = self.threads.clamp(1, 16);
+        self.audio_duck_percent = self.audio_duck_percent.clamp(0, 80);
         self.hotwords = self
             .hotwords
             .into_iter()
@@ -219,6 +290,23 @@ impl AppSettings {
             .microphone
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
+        self.scratchpad_markdown_path = self
+            .scratchpad_markdown_path
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        self.voice_macros = self
+            .voice_macros
+            .into_iter()
+            .filter_map(|m| {
+                let trigger = m.trigger.trim().to_string();
+                let expansion = m.expansion.trim().to_string();
+                if trigger.is_empty() || expansion.is_empty() {
+                    None
+                } else {
+                    Some(VoiceMacro { trigger, expansion })
+                }
+            })
+            .collect();
         self
     }
 
@@ -300,6 +388,7 @@ mod tests {
             shortcut_modifiers: vec!["win".into(), "CTRL".into(), "bad".into()],
             double_tap_interval_ms: 50,
             threads: 99,
+            audio_duck_percent: 200,
             hotwords: vec!["  Kubernetes ".into(), "".into()],
             microphone: Some("  ".into()),
             ..Default::default()
@@ -308,6 +397,7 @@ mod tests {
         assert_eq!(s.shortcut_modifiers, vec!["Ctrl", "Win"]);
         assert_eq!(s.double_tap_interval_ms, 150);
         assert_eq!(s.threads, 16);
+        assert_eq!(s.audio_duck_percent, 80);
         assert_eq!(s.hotwords, vec!["Kubernetes"]);
         assert_eq!(s.microphone, None);
     }

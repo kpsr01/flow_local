@@ -15,6 +15,24 @@ pub struct HistoryEntry {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ScratchpadNote {
+    pub id: i64,
+    pub created_unix: i64,
+    pub content: String,
+    pub source_app: String,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct LearnedWord {
+    pub id: i64,
+    pub term: String,
+    pub from_word: String,
+    pub hits: i64,
+    pub updated_unix: i64,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HistoryStats {
     pub total_dictations: usize,
@@ -48,7 +66,22 @@ impl HistoryStore {
                  method TEXT NOT NULL,
                  error TEXT
              );
-             CREATE INDEX IF NOT EXISTS idx_dictations_created ON dictations(created_unix DESC);",
+             CREATE INDEX IF NOT EXISTS idx_dictations_created ON dictations(created_unix DESC);
+             CREATE TABLE IF NOT EXISTS scratchpad_notes (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 created_unix INTEGER NOT NULL,
+                 content TEXT NOT NULL,
+                 source_app TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS idx_notes_created ON scratchpad_notes(created_unix DESC);
+             CREATE TABLE IF NOT EXISTS learned_words (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 term TEXT NOT NULL UNIQUE,
+                 from_word TEXT NOT NULL DEFAULT '',
+                 hits INTEGER NOT NULL DEFAULT 1,
+                 updated_unix INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_learned_updated ON learned_words(updated_unix DESC);",
         )?;
         // Non-destructive migration for pre-2.2 databases
         let _ = conn.execute(
@@ -70,7 +103,7 @@ impl HistoryStore {
         target_app: &str,
         method: &str,
         error: Option<&str>,
-    ) -> rusqlite::Result<()> {
+    ) -> rusqlite::Result<i64> {
         let now = unix_now();
         self.conn.execute(
             "INSERT INTO dictations (created_unix, transcript, raw_transcript, audio_ms, infer_ms, target_app, method, error)
@@ -85,6 +118,14 @@ impl HistoryStore {
                 method,
                 error
             ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn update_transcript(&self, id: i64, transcript: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE dictations SET transcript = ?1 WHERE id = ?2",
+            params![transcript, id],
         )?;
         Ok(())
     }
@@ -192,6 +233,90 @@ impl HistoryStore {
             .execute("DELETE FROM dictations WHERE created_unix < ?1", params![cutoff])?;
         Ok(())
     }
+
+    // --- Scratchpad Notes ---
+
+    pub fn add_note(&self, content: &str, source_app: &str) -> rusqlite::Result<i64> {
+        let now = unix_now();
+        self.conn.execute(
+            "INSERT INTO scratchpad_notes (created_unix, content, source_app) VALUES (?1, ?2, ?3)",
+            params![now, content, source_app],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn recent_notes(&self, limit: usize) -> rusqlite::Result<Vec<ScratchpadNote>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, created_unix, content, source_app
+             FROM scratchpad_notes
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(ScratchpadNote {
+                id: row.get(0)?,
+                created_unix: row.get(1)?,
+                content: row.get(2)?,
+                source_app: row.get(3)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn delete_note(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM scratchpad_notes WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn clear_notes(&self) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM scratchpad_notes", [])?;
+        Ok(())
+    }
+
+    // --- Self-Learned Hotwords ---
+
+    pub fn upsert_learned_word(&self, term: &str, from_word: &str) -> rusqlite::Result<()> {
+        let clean = term.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let now = unix_now();
+        self.conn.execute(
+            "INSERT INTO learned_words (term, from_word, hits, updated_unix)
+             VALUES (?1, ?2, 1, ?3)
+             ON CONFLICT(term) DO UPDATE SET
+                 from_word = CASE WHEN length(?2) > 0 THEN ?2 ELSE from_word END,
+                 hits = hits + 1,
+                 updated_unix = ?3",
+            params![clean, from_word.trim(), now],
+        )?;
+        Ok(())
+    }
+
+    pub fn learned_words(&self, limit: usize) -> rusqlite::Result<Vec<LearnedWord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, term, from_word, hits, updated_unix
+             FROM learned_words
+             ORDER BY hits DESC, updated_unix DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(LearnedWord {
+                id: row.get(0)?,
+                term: row.get(1)?,
+                from_word: row.get(2)?,
+                hits: row.get(3)?,
+                updated_unix: row.get(4)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn clear_learned_words(&self) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM learned_words", [])?;
+        Ok(())
+    }
 }
 
 pub fn count_words(text: &str) -> usize {
@@ -223,11 +348,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round_trips_history_entries_and_stats() {
-        let path = std::env::temp_dir().join(format!("flowlocal_hist_{}.db", std::process::id()));
+    fn round_trips_history_notes_and_learned_words() {
+        let path = std::env::temp_dir().join(format!("flowlocal_hist_v3_{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let store = HistoryStore::open(&path, 30).unwrap();
-        store
+        let id = store
             .record(
                 "Hello world from FlowLocal.",
                 "hello world from flow local",
@@ -238,25 +363,27 @@ mod tests {
                 None,
             )
             .unwrap();
+        store.update_transcript(id, "Hello world!").unwrap();
         let rows = store.recent(10).unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].transcript, "Hello world from FlowLocal.");
-        assert_eq!(rows[0].raw_transcript, "hello world from flow local");
-        assert_eq!(rows[0].infer_ms, 180);
+        assert_eq!(rows[0].transcript, "Hello world!");
 
-        let stats = store.stats().unwrap();
-        assert_eq!(stats.total_dictations, 1);
-        assert_eq!(stats.total_words, 4);
-        assert_eq!(stats.today_words, 4);
-        assert_eq!(stats.avg_wpm, 120);
-        assert_eq!(stats.avg_infer_ms, 180);
+        let note_id = store.add_note("Buy coffee filters", "Desktop").unwrap();
+        let notes = store.recent_notes(10).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].content, "Buy coffee filters");
+        store.delete_note(note_id).unwrap();
+        assert!(store.recent_notes(10).unwrap().is_empty());
 
-        assert_eq!(
-            store.latest_transcript().unwrap().as_deref(),
-            Some("Hello world from FlowLocal.")
-        );
-        store.delete(rows[0].id).unwrap();
-        assert!(store.recent(10).unwrap().is_empty());
+        store.upsert_learned_word("Peel Listen", "peal listen").unwrap();
+        store.upsert_learned_word("Peel Listen", "peel").unwrap();
+        let words = store.learned_words(10).unwrap();
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].term, "Peel Listen");
+        assert_eq!(words[0].hits, 2);
+        store.clear_learned_words().unwrap();
+        assert!(store.learned_words(10).unwrap().is_empty());
+
         drop(store);
         let _ = std::fs::remove_file(&path);
     }

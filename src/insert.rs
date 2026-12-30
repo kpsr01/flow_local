@@ -9,8 +9,9 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_INSERT, VK_LCONTROL, VK_LMENU,
-    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
+    KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_INSERT, VK_LCONTROL,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT, VK_V, VK_Z,
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -75,8 +76,76 @@ pub fn insert_text(target: Option<&ActiveTarget>, text: &str) -> InsertionOutcom
     }
 }
 
+/// Undo the most recent paste inside the target window (Ctrl+Z for GUI apps,
+/// or exact Backspace count for terminals where Ctrl+Z suspends processes).
+pub fn undo_last_paste(target: &ActiveTarget, char_count: usize) -> bool {
+    if !target.restore_and_validate() {
+        return false;
+    }
+    wait_for_modifiers_released(Duration::from_millis(250));
+    if target.is_terminal {
+        send_backspaces(char_count.min(400)).is_ok()
+    } else {
+        send_key_chord(VK_CONTROL, VK_Z).is_ok()
+    }
+}
+
+/// Replace the most recent paste in-place with a re-rolled variant.
+pub fn replace_last_paste(
+    target: &ActiveTarget,
+    prev_char_count: usize,
+    new_text: &str,
+) -> InsertionOutcome {
+    if !undo_last_paste(target, prev_char_count) {
+        let _ = set_clipboard_text(new_text);
+        return InsertionOutcome {
+            inserted: false,
+            method: "clipboard",
+            error: Some("Could not refocus target; re-rolled text copied".into()),
+        };
+    }
+    std::thread::sleep(Duration::from_millis(55));
+    insert_text(Some(target), new_text)
+}
+
+/// Send Enter key after a paste when opt-in spoken "send it" is triggered.
+pub fn send_enter_key() -> Result<(), String> {
+    std::thread::sleep(Duration::from_millis(45));
+    let inputs = [key_input(VK_RETURN, false), key_input(VK_RETURN, true)];
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize == inputs.len() {
+        Ok(())
+    } else {
+        Err("SendInput failed for Enter key".into())
+    }
+}
+
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     set_clipboard_text(text)
+}
+
+pub fn get_clipboard_text() -> Option<String> {
+    open_clipboard_retry().ok()?;
+    let result = unsafe {
+        let handle = GetClipboardData(CF_UNICODETEXT).ok();
+        let text = handle.and_then(|h| {
+            let ptr = GlobalLock(HGLOBAL(h.0)) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let s = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(HGLOBAL(h.0));
+            Some(s)
+        });
+        let _ = CloseClipboard();
+        text
+    };
+    result
 }
 
 fn try_clipboard_paste(text: &str, is_terminal: bool) -> Result<(), String> {
@@ -136,7 +205,24 @@ fn send_key_chord(modifier: VIRTUAL_KEY, key: VIRTUAL_KEY) -> Result<(), String>
     if sent as usize == inputs.len() {
         Ok(())
     } else {
-        Err("SendInput failed for paste chord".into())
+        Err("SendInput failed for key chord".into())
+    }
+}
+
+fn send_backspaces(count: usize) -> Result<(), String> {
+    if count == 0 {
+        return Ok(());
+    }
+    let mut inputs = Vec::with_capacity(count * 2);
+    for _ in 0..count {
+        inputs.push(key_input(VK_BACK, false));
+        inputs.push(key_input(VK_BACK, true));
+    }
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize == inputs.len() {
+        Ok(())
+    } else {
+        Err("SendInput failed for backspaces".into())
     }
 }
 
@@ -203,30 +289,6 @@ fn open_clipboard_retry() -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(12));
     }
     Err("OpenClipboard timed out".into())
-}
-
-fn get_clipboard_text() -> Option<String> {
-    open_clipboard_retry().ok()?;
-    let result = unsafe {
-        let handle = GetClipboardData(CF_UNICODETEXT).ok();
-        let text = handle.and_then(|h| {
-            let ptr = GlobalLock(HGLOBAL(h.0)) as *const u16;
-            if ptr.is_null() {
-                return None;
-            }
-            let mut len = 0usize;
-            while *ptr.add(len) != 0 {
-                len += 1;
-            }
-            let slice = std::slice::from_raw_parts(ptr, len);
-            let s = String::from_utf16_lossy(slice);
-            let _ = GlobalUnlock(HGLOBAL(h.0));
-            Some(s)
-        });
-        let _ = CloseClipboard();
-        text
-    };
-    result
 }
 
 fn set_clipboard_text(text: &str) -> Result<(), String> {

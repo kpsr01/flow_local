@@ -20,6 +20,8 @@ pub struct AudioRecorder {
     _stream: Stream,
     samples: Arc<Mutex<Vec<f32>>>,
     level: Arc<AtomicU32>,
+    peak_rms: Arc<AtomicU32>,
+    clip_frames: Arc<AtomicU32>,
     source_rate: u32,
 }
 
@@ -47,6 +49,8 @@ impl AudioRecorder {
             source_rate as usize * 15,
         )));
         let level = Arc::new(AtomicU32::new(0));
+        let peak_rms = Arc::new(AtomicU32::new(0));
+        let clip_frames = Arc::new(AtomicU32::new(0));
 
         let err_fn = |err| {
             let _ = err;
@@ -54,12 +58,16 @@ impl AudioRecorder {
 
         let samples_cb = Arc::clone(&samples);
         let level_cb = Arc::clone(&level);
+        let peak_cb = Arc::clone(&peak_rms);
+        let clip_cb = Arc::clone(&clip_frames);
 
         let stream = match sample_format {
             SampleFormat::F32 => device
                 .build_input_stream(
                     &config,
-                    move |data: &[f32], _| push_interleaved_f32(data, channels, &samples_cb, &level_cb),
+                    move |data: &[f32], _| {
+                        push_interleaved_f32(data, channels, &samples_cb, &level_cb, &peak_cb, &clip_cb)
+                    },
                     err_fn,
                     None,
                 )
@@ -75,7 +83,7 @@ impl AudioRecorder {
                                     / channels as f32
                             })
                             .collect();
-                        push_mono(&mono, &samples_cb, &level_cb);
+                        push_mono(&mono, &samples_cb, &level_cb, &peak_cb, &clip_cb);
                     },
                     err_fn,
                     None,
@@ -95,7 +103,7 @@ impl AudioRecorder {
                                     / channels as f32
                             })
                             .collect();
-                        push_mono(&mono, &samples_cb, &level_cb);
+                        push_mono(&mono, &samples_cb, &level_cb, &peak_cb, &clip_cb);
                     },
                     err_fn,
                     None,
@@ -112,6 +120,8 @@ impl AudioRecorder {
             _stream: stream,
             samples,
             level,
+            peak_rms,
+            clip_frames,
             source_rate,
         })
     }
@@ -119,6 +129,33 @@ impl AudioRecorder {
     /// Live input level normalized to 0.0..=1.0 for the overlay meter.
     pub fn level(&self) -> f32 {
         f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    /// Maximum RMS observed since recording started (used for dead/muted mic detection).
+    pub fn peak_rms(&self) -> f32 {
+        f32::from_bits(self.peak_rms.load(Ordering::Relaxed))
+    }
+
+    /// True if microphone input has clipped repeatedly during this recording.
+    pub fn is_clipping(&self) -> bool {
+        self.clip_frames.load(Ordering::Relaxed) >= 4
+    }
+
+    /// Non-destructive snapshot of the trailing `max_secs` of recorded audio at 16 kHz mono
+    /// for live caption preview inside the floating pill.
+    pub fn snapshot_16k(&self, max_secs: usize) -> Vec<f32> {
+        let max_src = (self.source_rate as usize).saturating_mul(max_secs.max(2));
+        let slice_copy = {
+            let Ok(guard) = self.samples.lock() else {
+                return Vec::new();
+            };
+            if guard.is_empty() {
+                return Vec::new();
+            }
+            let start = guard.len().saturating_sub(max_src);
+            guard[start..].to_vec()
+        };
+        resample_linear(&slice_copy, self.source_rate, TARGET_SAMPLE_RATE)
     }
 
     /// Stop capture and return resampled 16 kHz mono f32 samples plus audio duration in ms.
@@ -140,26 +177,48 @@ fn push_interleaved_f32(
     channels: usize,
     samples: &Arc<Mutex<Vec<f32>>>,
     level: &Arc<AtomicU32>,
+    peak_rms: &Arc<AtomicU32>,
+    clip_frames: &Arc<AtomicU32>,
 ) {
     if channels == 1 {
-        push_mono(data, samples, level);
+        push_mono(data, samples, level, peak_rms, clip_frames);
         return;
     }
     let mono: Vec<f32> = data
         .chunks_exact(channels)
         .map(|frame| frame.iter().copied().sum::<f32>() / channels as f32)
         .collect();
-    push_mono(&mono, samples, level);
+    push_mono(&mono, samples, level, peak_rms, clip_frames);
 }
 
-fn push_mono(mono: &[f32], samples: &Arc<Mutex<Vec<f32>>>, level: &Arc<AtomicU32>) {
+fn push_mono(
+    mono: &[f32],
+    samples: &Arc<Mutex<Vec<f32>>>,
+    level: &Arc<AtomicU32>,
+    peak_rms: &Arc<AtomicU32>,
+    clip_frames: &Arc<AtomicU32>,
+) {
     if mono.is_empty() {
         return;
     }
-    let sum_sq: f32 = mono.iter().map(|&s| s * s).sum();
+    let mut sum_sq = 0.0f32;
+    let mut clipped = false;
+    for &s in mono {
+        sum_sq += s * s;
+        if s.abs() >= 0.985 {
+            clipped = true;
+        }
+    }
     let rms = (sum_sq / mono.len() as f32).sqrt();
     let meter = (rms * 7.5).clamp(0.0, 1.0);
     level.store(meter.to_bits(), Ordering::Relaxed);
+    let prev_peak = f32::from_bits(peak_rms.load(Ordering::Relaxed));
+    if rms > prev_peak {
+        peak_rms.store(rms.to_bits(), Ordering::Relaxed);
+    }
+    if clipped {
+        clip_frames.fetch_add(1, Ordering::Relaxed);
+    }
     if let Ok(mut guard) = samples.lock() {
         guard.extend_from_slice(mono);
     }

@@ -1,9 +1,11 @@
 use crate::audio::list_input_devices;
 use crate::cleanup::LLAMA_CPP_RELEASE;
-use crate::history::{HistoryEntry, HistoryStats, count_words, format_relative_time};
+use crate::history::{
+    HistoryEntry, HistoryStats, LearnedWord, ScratchpadNote, count_words, format_relative_time,
+};
 use crate::settings::{
     AppSettings, CleanupContext, CleanupModel, CleanupStructure, CleanupStyling, ModelVariant,
-    app_data_dir, cleanup_models_dir, models_dir,
+    VoiceMacro, app_data_dir, cleanup_models_dir, default_voice_macros, models_dir,
 };
 use crate::ui::{pcwstr, to_wide};
 use crate::update::CURRENT_VERSION;
@@ -41,12 +43,16 @@ const ID_EDIT_DOUBLETAP: i32 = 301;
 const ID_EDIT_HOTWORDS: i32 = 302;
 const ID_EDIT_SEARCH: i32 = 303;
 const ID_EDIT_TRANSCRIPT: i32 = 304;
+const ID_EDIT_MD_PATH: i32 = 305;
+const ID_EDIT_MACROS: i32 = 306;
 const EN_CHANGE: u32 = 0x0300;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NavPage {
     General,
     History,
+    NotesMacros,
+    Smart,
     Shortcuts,
     Microphone,
     Model,
@@ -55,7 +61,7 @@ enum NavPage {
     Updates,
 }
 
-const NAV_ITEMS: [(NavPage, &str, &str, &str); 8] = [
+const NAV_ITEMS: [(NavPage, &str, &str, &str); 10] = [
     (
         NavPage::General,
         "Get started",
@@ -67,6 +73,18 @@ const NAV_ITEMS: [(NavPage, &str, &str, &str); 8] = [
         "History",
         "Find, review, copy cleaned or raw transcripts, and manage history.",
         "\u{E81C}",
+    ),
+    (
+        NavPage::NotesMacros,
+        "Notes & macros",
+        "Scratchpad thoughts caught without a text box, plus live voice macros.",
+        "\u{E70B}",
+    ),
+    (
+        NavPage::Smart,
+        "Smart features",
+        "Context routing, audio ducking, live captions, self-learning, and triggers.",
+        "\u{E945}",
     ),
     (
         NavPage::Shortcuts,
@@ -83,19 +101,19 @@ const NAV_ITEMS: [(NavPage, &str, &str, &str); 8] = [
     (
         NavPage::Model,
         "Speech & cleanup",
-        "Choose Peel Listen 1 ASR, local CPU speech cleanup, and boosted hotwords.",
+        "Choose English Peel or 99-language Whisper ASR, CPU cleanup SLM, and hotwords.",
         "\u{E7F5}",
     ),
     (
         NavPage::Privacy,
         "Privacy & storage",
-        "Control local retention, storage, and history deletion.",
+        "Control local retention, Auto-Incognito vault, and history deletion.",
         "\u{E72E}",
     ),
     (
         NavPage::Status,
         "System status",
-        "Check local speech models, runtime, and diagnostics.",
+        "Check local speech models, runtime, learned terms, and diagnostics.",
         "\u{E9D9}",
     ),
     (
@@ -111,6 +129,9 @@ pub enum SettingsUiEvent {
     CopyHistory(String),
     DeleteHistory(i64),
     ClearHistory,
+    DeleteNote(i64),
+    ClearNotes,
+    ClearLearnedWords,
     CheckForUpdates,
 }
 
@@ -140,6 +161,15 @@ enum ClickTarget {
     CopyRawTranscript,
     DeleteTranscript,
     ClearHistory,
+    NoteRow(usize),
+    CopyNote,
+    DeleteNote,
+    ClearNotes,
+    SaveNotesMacros,
+    ResetDefaultMacros,
+    ToggleSmart(u8),
+    SaveSmart,
+    ClearLearnedWords,
     OpenDataFolder,
     CheckForUpdates,
     OpenReleasePage,
@@ -166,13 +196,29 @@ struct WindowState {
     draft_structure: CleanupStructure,
     draft_context: CleanupContext,
     draft_retention_days: u32,
+    // v3.0 Smart drafts
+    draft_auto_context: bool,
+    draft_workspace_hotwords: bool,
+    draft_clipboard_context: bool,
+    draft_audio_ducking: bool,
+    draft_live_captions: bool,
+    draft_scratchpad_catch: bool,
+    draft_self_learning: bool,
+    draft_auto_incognito: bool,
+    draft_spoken_scratch: bool,
+    draft_spoken_send: bool,
+    draft_macros_enabled: bool,
     history_failed_only: bool,
     mic_names: Vec<String>,
     history: Vec<HistoryEntry>,
     stats: HistoryStats,
+    notes: Vec<ScratchpadNote>,
+    learned_words: Vec<LearnedWord>,
     filtered_indices: Vec<usize>,
     selected_history: Option<usize>,
     history_scroll: i32,
+    selected_note: Option<usize>,
+    notes_scroll: i32,
     status_line: String,
     update_status: String,
     update_url: String,
@@ -184,6 +230,8 @@ struct WindowState {
     edit_hotwords: HWND,
     edit_search: HWND,
     edit_transcript: HWND,
+    edit_md_path: HWND,
+    edit_macros: HWND,
     edit_font: HFONT,
     edit_brush: HBRUSH,
     on_event: Box<dyn Fn(SettingsUiEvent)>,
@@ -201,6 +249,8 @@ impl SettingsWindow {
         settings: &AppSettings,
         history: &[HistoryEntry],
         stats: HistoryStats,
+        notes: &[ScratchpadNote],
+        learned_words: &[LearnedWord],
         status: &str,
         update_status: &str,
         update_url: &str,
@@ -208,7 +258,16 @@ impl SettingsWindow {
     ) {
         if let Some(existing) = slot.as_mut() {
             if unsafe { IsWindow(existing.hwnd).as_bool() } {
-                existing.refresh(settings, history, stats, status, update_status, update_url);
+                existing.refresh(
+                    settings,
+                    history,
+                    stats,
+                    notes,
+                    learned_words,
+                    status,
+                    update_status,
+                    update_url,
+                );
                 unsafe {
                     if IsIconic(existing.hwnd).as_bool() {
                         let _ = ShowWindow(existing.hwnd, SW_RESTORE);
@@ -225,6 +284,8 @@ impl SettingsWindow {
             settings,
             history,
             stats,
+            notes,
+            learned_words,
             status,
             update_status,
             update_url,
@@ -246,11 +307,26 @@ impl SettingsWindow {
         }
     }
 
+    pub fn navigate_to_notes(&mut self) {
+        if self.state_ptr.is_null() || !unsafe { IsWindow(self.hwnd).as_bool() } {
+            return;
+        }
+        unsafe {
+            let st = &mut *self.state_ptr;
+            st.page = NavPage::NotesMacros;
+            layout_native_edits(st);
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn refresh(
         &mut self,
         settings: &AppSettings,
         history: &[HistoryEntry],
         stats: HistoryStats,
+        notes: &[ScratchpadNote],
+        learned_words: &[LearnedWord],
         status: &str,
         update_status: &str,
         update_url: &str,
@@ -260,16 +336,28 @@ impl SettingsWindow {
         }
         unsafe {
             let st = &mut *self.state_ptr;
-            st.sync_from_app(settings, history, stats, status, update_status, update_url);
+            st.sync_from_app(
+                settings,
+                history,
+                stats,
+                notes,
+                learned_words,
+                status,
+                update_status,
+                update_url,
+            );
             layout_native_edits(st);
             let _ = InvalidateRect(self.hwnd, None, false);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create(
         settings: &AppSettings,
         history: &[HistoryEntry],
         stats: HistoryStats,
+        notes: &[ScratchpadNote],
+        learned_words: &[LearnedWord],
         status: &str,
         update_status: &str,
         update_url: &str,
@@ -361,6 +449,10 @@ impl SettingsWindow {
             let search_cue = to_wide("Search transcripts or apps…");
             SendMessageW(edit_search, EM_SETCUEBANNER, WPARAM(1), LPARAM(search_cue.as_ptr() as isize));
             let edit_transcript = create_dark_edit(hwnd, hinst, edit_font, ID_EDIT_TRANSCRIPT, true, true);
+            let edit_md_path = create_dark_edit(hwnd, hinst, edit_font, ID_EDIT_MD_PATH, false, false);
+            let md_cue = to_wide("Optional: C:\\Users\\you\\Obsidian\\Daily.md");
+            SendMessageW(edit_md_path, EM_SETCUEBANNER, WPARAM(1), LPARAM(md_cue.as_ptr() as isize));
+            let edit_macros = create_dark_edit(hwnd, hinst, edit_font, ID_EDIT_MACROS, true, false);
 
             let mut state = Box::new(WindowState {
                 hwnd,
@@ -377,13 +469,28 @@ impl SettingsWindow {
                 draft_structure: settings.cleanup_structure,
                 draft_context: settings.cleanup_context,
                 draft_retention_days: settings.retention_days,
+                draft_auto_context: settings.auto_context_enabled,
+                draft_workspace_hotwords: settings.workspace_hotwords_enabled,
+                draft_clipboard_context: settings.clipboard_context_enabled,
+                draft_audio_ducking: settings.audio_ducking_enabled,
+                draft_live_captions: settings.live_captions_enabled,
+                draft_scratchpad_catch: settings.scratchpad_catch_enabled,
+                draft_self_learning: settings.self_learning_enabled,
+                draft_auto_incognito: settings.auto_incognito_enabled,
+                draft_spoken_scratch: settings.spoken_scratch_that_enabled,
+                draft_spoken_send: settings.spoken_send_it_enabled,
+                draft_macros_enabled: settings.macros_enabled,
                 history_failed_only: false,
                 mic_names: list_input_devices(),
                 history: history.to_vec(),
                 stats,
+                notes: notes.to_vec(),
+                learned_words: learned_words.to_vec(),
                 filtered_indices: (0..history.len()).collect(),
                 selected_history: if history.is_empty() { None } else { Some(0) },
                 history_scroll: 0,
+                selected_note: if notes.is_empty() { None } else { Some(0) },
+                notes_scroll: 0,
                 status_line: status.to_string(),
                 update_status: update_status.to_string(),
                 update_url: update_url.to_string(),
@@ -394,6 +501,8 @@ impl SettingsWindow {
                 edit_hotwords,
                 edit_search,
                 edit_transcript,
+                edit_md_path,
+                edit_macros,
                 edit_font,
                 edit_brush,
                 on_event,
@@ -430,11 +539,14 @@ impl Drop for SettingsWindow {
 }
 
 impl WindowState {
+    #[allow(clippy::too_many_arguments)]
     fn sync_from_app(
         &mut self,
         settings: &AppSettings,
         history: &[HistoryEntry],
         stats: HistoryStats,
+        notes: &[ScratchpadNote],
+        learned_words: &[LearnedWord],
         status: &str,
         update_status: &str,
         update_url: &str,
@@ -450,8 +562,29 @@ impl WindowState {
         self.draft_structure = settings.cleanup_structure;
         self.draft_context = settings.cleanup_context;
         self.draft_retention_days = settings.retention_days;
+        self.draft_auto_context = settings.auto_context_enabled;
+        self.draft_workspace_hotwords = settings.workspace_hotwords_enabled;
+        self.draft_clipboard_context = settings.clipboard_context_enabled;
+        self.draft_audio_ducking = settings.audio_ducking_enabled;
+        self.draft_live_captions = settings.live_captions_enabled;
+        self.draft_scratchpad_catch = settings.scratchpad_catch_enabled;
+        self.draft_self_learning = settings.self_learning_enabled;
+        self.draft_auto_incognito = settings.auto_incognito_enabled;
+        self.draft_spoken_scratch = settings.spoken_scratch_that_enabled;
+        self.draft_spoken_send = settings.spoken_send_it_enabled;
+        self.draft_macros_enabled = settings.macros_enabled;
         self.history = history.to_vec();
         self.stats = stats;
+        self.notes = notes.to_vec();
+        self.learned_words = learned_words.to_vec();
+        if let Some(sel) = self.selected_note {
+            if sel >= self.notes.len() {
+                self.selected_note = if self.notes.is_empty() { None } else { Some(0) };
+            }
+        } else if !self.notes.is_empty() {
+            self.selected_note = Some(0);
+        }
+        self.notes_scroll = self.notes_scroll.clamp(0, self.notes.len().saturating_sub(1) as i32);
         self.status_line = status.to_string();
         self.update_status = update_status.to_string();
         self.update_url = update_url.to_string();
@@ -463,6 +596,18 @@ impl WindowState {
         unsafe {
             set_edit_text(self.edit_doubletap, &self.settings.double_tap_interval_ms.to_string());
             set_edit_text(self.edit_hotwords, &self.settings.hotwords.join(", "));
+            set_edit_text(
+                self.edit_md_path,
+                self.settings.scratchpad_markdown_path.as_deref().unwrap_or(""),
+            );
+            let macros_text = self
+                .settings
+                .voice_macros
+                .iter()
+                .map(|m| format!("{} = {}", m.trigger, m.expansion))
+                .collect::<Vec<_>>()
+                .join("\r\n");
+            set_edit_text(self.edit_macros, &macros_text);
             self.update_transcript_box();
         }
     }
@@ -535,6 +680,22 @@ impl WindowState {
             .filter(|s| !s.is_empty())
             .collect();
 
+        let md_path = unsafe { get_edit_text(self.edit_md_path) };
+        let macros_raw = unsafe { get_edit_text(self.edit_macros) };
+        let voice_macros: Vec<VoiceMacro> = macros_raw
+            .lines()
+            .filter_map(|line| {
+                let (k, v) = line.split_once('=')?;
+                let trigger = k.trim().to_string();
+                let expansion = v.trim().to_string();
+                if trigger.is_empty() || expansion.is_empty() {
+                    None
+                } else {
+                    Some(VoiceMacro { trigger, expansion })
+                }
+            })
+            .collect();
+
         AppSettings {
             shortcut_modifiers: mods,
             hands_free_enabled: self.draft_hands_free,
@@ -554,6 +715,24 @@ impl WindowState {
             },
             overlay_left: self.settings.overlay_left,
             overlay_top: self.settings.overlay_top,
+            auto_context_enabled: self.draft_auto_context,
+            workspace_hotwords_enabled: self.draft_workspace_hotwords,
+            clipboard_context_enabled: self.draft_clipboard_context,
+            audio_ducking_enabled: self.draft_audio_ducking,
+            audio_duck_percent: self.settings.audio_duck_percent,
+            live_captions_enabled: self.draft_live_captions,
+            scratchpad_catch_enabled: self.draft_scratchpad_catch,
+            scratchpad_markdown_path: if md_path.trim().is_empty() {
+                None
+            } else {
+                Some(md_path.trim().to_string())
+            },
+            self_learning_enabled: self.draft_self_learning,
+            auto_incognito_enabled: self.draft_auto_incognito,
+            spoken_scratch_that_enabled: self.draft_spoken_scratch,
+            spoken_send_it_enabled: self.draft_spoken_send,
+            macros_enabled: self.draft_macros_enabled,
+            voice_macros,
         }
         .normalized()
     }
@@ -704,6 +883,75 @@ impl WindowState {
                 self.feedback_msg = "Cleared all history entries.".into();
                 (self.on_event)(SettingsUiEvent::ClearHistory);
             }
+            ClickTarget::NoteRow(idx) => {
+                if idx < self.notes.len() {
+                    self.selected_note = Some(idx);
+                }
+            }
+            ClickTarget::CopyNote => {
+                if let Some(idx) = self.selected_note
+                    && let Some(n) = self.notes.get(idx)
+                {
+                    self.feedback_msg = "Scratchpad note copied to clipboard.".into();
+                    (self.on_event)(SettingsUiEvent::CopyHistory(n.content.clone()));
+                }
+            }
+            ClickTarget::DeleteNote => {
+                if let Some(idx) = self.selected_note
+                    && let Some(n) = self.notes.get(idx)
+                {
+                    let id = n.id;
+                    self.feedback_msg = "Deleted scratchpad note.".into();
+                    (self.on_event)(SettingsUiEvent::DeleteNote(id));
+                }
+            }
+            ClickTarget::ClearNotes => {
+                self.feedback_msg = "Cleared all scratchpad notes.".into();
+                (self.on_event)(SettingsUiEvent::ClearNotes);
+            }
+            ClickTarget::SaveNotesMacros => {
+                let updated = self.build_updated_settings();
+                self.feedback_msg = format!(
+                    "Saved {} voice macro(s) & markdown catch path.",
+                    updated.voice_macros.len()
+                );
+                (self.on_event)(SettingsUiEvent::Save(updated));
+            }
+            ClickTarget::ResetDefaultMacros => {
+                let defaults = default_voice_macros();
+                let txt = defaults
+                    .iter()
+                    .map(|m| format!("{} = {}", m.trigger, m.expansion))
+                    .collect::<Vec<_>>()
+                    .join("\r\n");
+                unsafe { set_edit_text(self.edit_macros, &txt) };
+                let updated = self.build_updated_settings();
+                self.feedback_msg = "Restored default live voice macros.".into();
+                (self.on_event)(SettingsUiEvent::Save(updated));
+            }
+            ClickTarget::ToggleSmart(idx) => match idx {
+                0 => self.draft_auto_context = !self.draft_auto_context,
+                1 => self.draft_workspace_hotwords = !self.draft_workspace_hotwords,
+                2 => self.draft_clipboard_context = !self.draft_clipboard_context,
+                3 => self.draft_audio_ducking = !self.draft_audio_ducking,
+                4 => self.draft_live_captions = !self.draft_live_captions,
+                5 => self.draft_scratchpad_catch = !self.draft_scratchpad_catch,
+                6 => self.draft_self_learning = !self.draft_self_learning,
+                7 => self.draft_auto_incognito = !self.draft_auto_incognito,
+                8 => self.draft_spoken_scratch = !self.draft_spoken_scratch,
+                9 => self.draft_spoken_send = !self.draft_spoken_send,
+                10 => self.draft_macros_enabled = !self.draft_macros_enabled,
+                _ => {}
+            },
+            ClickTarget::SaveSmart => {
+                let updated = self.build_updated_settings();
+                self.feedback_msg = "Smart features saved and active.".into();
+                (self.on_event)(SettingsUiEvent::Save(updated));
+            }
+            ClickTarget::ClearLearnedWords => {
+                self.feedback_msg = "Cleared auto-learned dictionary.".into();
+                (self.on_event)(SettingsUiEvent::ClearLearnedWords);
+            }
             ClickTarget::OpenDataFolder => unsafe {
                 let dir = app_data_dir();
                 let _ = std::fs::create_dir_all(&dir);
@@ -805,7 +1053,14 @@ unsafe fn layout_native_edits(st: &mut WindowState) {
         let card_top = px(106.0);
 
         // Hide all edits first
-        for e in [st.edit_doubletap, st.edit_hotwords, st.edit_search, st.edit_transcript] {
+        for e in [
+            st.edit_doubletap,
+            st.edit_hotwords,
+            st.edit_search,
+            st.edit_transcript,
+            st.edit_md_path,
+            st.edit_macros,
+        ] {
             let _ = ShowWindow(e, SW_HIDE);
         }
 
@@ -817,6 +1072,36 @@ unsafe fn layout_native_edits(st: &mut WindowState) {
                 let y = main_y + px(278.0);
                 let _ = MoveWindow(st.edit_doubletap, x, y, px(84.0), px(26.0), true);
                 let _ = ShowWindow(st.edit_doubletap, SW_SHOW);
+            }
+            NavPage::NotesMacros => {
+                let split_h = (ch - card_top - px(44.0)).max(px(300.0));
+                let left_w = ((content_w as f32) * 0.46).round() as i32;
+                let right_x = content_x + left_w + px(16.0);
+                let right_w = (content_w - left_w - px(16.0)).max(px(220.0));
+
+                // Left card bottom: optional Obsidian/Markdown path input
+                let md_y = card_top + split_h - px(90.0);
+                let _ = MoveWindow(
+                    st.edit_md_path,
+                    content_x + px(20.0),
+                    md_y + px(24.0),
+                    (left_w - px(40.0)).max(px(120.0)),
+                    px(24.0),
+                    true,
+                );
+                let _ = ShowWindow(st.edit_md_path, SW_SHOW);
+
+                // Right card: Voice Macros multiline editor
+                let macros_h = (split_h - px(188.0)).max(px(120.0));
+                let _ = MoveWindow(
+                    st.edit_macros,
+                    right_x + px(20.0),
+                    card_top + px(92.0),
+                    (right_w - px(40.0)).max(px(140.0)),
+                    macros_h,
+                    true,
+                );
+                let _ = ShowWindow(st.edit_macros, SW_SHOW);
             }
             NavPage::Model => {
                 let x = content_x + px(24.0);
@@ -966,13 +1251,13 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
         ));
 
         // Nav items
-        let mut nav_y = px(88.0);
+        let mut nav_y = px(84.0);
         for (page, title, _, glyph) in NAV_ITEMS {
             let item_rect = RECT {
                 left: px(12.0),
                 top: nav_y,
                 right: rail_w - px(12.0),
-                bottom: nav_y + px(38.0),
+                bottom: nav_y + px(35.0),
             };
             let selected = st.page == page;
             let hovered = st.hover == Some(ClickTarget::Nav(page));
@@ -1052,7 +1337,7 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 rect: item_rect,
                 target: ClickTarget::Nav(page),
             });
-            nav_y += px(42.0);
+            nav_y += px(38.0);
         }
 
         // Bottom nav version
@@ -1421,23 +1706,39 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 let inner_x = content_x + px(24.0);
                 let inner_w = content_w - px(48.0);
 
-                // Stage 1: Peel Listen 1 ASR
+                // Stage 1: Speech Recognition (Peel English + Whisper Multilingual)
                 text_ops.push(TextOp::new(
                     RECT { left: inner_x, top: card_top + px(18.0), right: inner_x + inner_w, bottom: card_top + px(40.0) },
-                    "1. Speech recognition · Peel Listen 1 (CPU Zipformer)",
+                    "1. Speech recognition (100% local CPU)",
                     "Segoe UI", px(15.5), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
                 ));
 
-                let half_w = (inner_w - px(12.0)) / 2;
+                let asr_third = (inner_w - px(20.0)) / 3;
                 let asr_opts = [
-                    (ModelVariant::Int8_71Mb, "71 MB (INT8) — Recommended", "6.49% WER · ~0.18s per 5s on CPU", inner_x),
-                    (ModelVariant::Int4_46Mb, "46 MB (INT4) — Smaller", "6.83% WER · smallest footprint", inner_x + half_w + px(12.0)),
+                    (
+                        ModelVariant::Int8_71Mb,
+                        "Peel 71 MB (EN INT8)",
+                        "Default · ~0.18s CPU · hotwords",
+                        inner_x,
+                    ),
+                    (
+                        ModelVariant::Int4_46Mb,
+                        "Peel 46 MB (EN INT4)",
+                        "Smallest · 6.83% WER · hotwords",
+                        inner_x + asr_third + px(10.0),
+                    ),
+                    (
+                        ModelVariant::WhisperBaseMulti,
+                        "Whisper Base (99 langs)",
+                        "161 MB · Hindi, Hinglish & global",
+                        inner_x + (asr_third + px(10.0)) * 2,
+                    ),
                 ];
                 for (variant, title, desc, ox) in asr_opts {
                     let r = RECT {
                         left: ox,
                         top: card_top + px(46.0),
-                        right: ox + half_w,
+                        right: ox + asr_third,
                         bottom: card_top + px(102.0),
                     };
                     let selected = st.draft_model == variant;
@@ -1814,6 +2115,218 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                     "Segoe UI", px(12.0), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_SINGLELINE,
                 ));
             }
+            NavPage::NotesMacros => {
+                let split_h = (h - card_top - px(44.0)).max(px(300.0));
+                let left_w = ((content_w as f32) * 0.46).round() as i32;
+                let right_x = content_x + left_w + px(16.0);
+                let right_w = (content_w - left_w - px(16.0)).max(px(220.0));
+
+                // Left Card: Scratchpad Notes
+                draw_round_card(
+                    pixels, w, h, content_x, card_top, left_w, split_h, 10.0 * s,
+                    (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
+                );
+                text_ops.push(TextOp::new(
+                    RECT { left: content_x + px(18.0), top: card_top + px(16.0), right: content_x + left_w - px(18.0), bottom: card_top + px(38.0) },
+                    "Scratchpad notes (Zero-Focus Catch)",
+                    "Segoe UI", px(15.5), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
+                ));
+                text_ops.push(TextOp::new(
+                    RECT { left: content_x + px(18.0), top: card_top + px(38.0), right: content_x + left_w - px(18.0), bottom: card_top + px(58.0) },
+                    "Dictations spoken when no text box was focused land here.",
+                    "Segoe UI", px(11.5), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                ));
+
+                let list_top = card_top + px(64.0);
+                let list_h = (split_h - px(214.0)).max(px(90.0));
+                draw_round_card(
+                    pixels, w, h, content_x + px(16.0), list_top, left_w - px(32.0), list_h, 7.0 * s,
+                    (0x14, 0x14, 0x19), (0x2D, 0x2D, 0x36),
+                );
+                if st.notes.is_empty() {
+                    text_ops.push(TextOp::new(
+                        RECT { left: content_x + px(24.0), top: list_top + px(20.0), right: content_x + left_w - px(24.0), bottom: list_top + list_h - px(16.0) },
+                        "No scratchpad notes yet.\nDictate anywhere without focusing a text input to catch a quick note.",
+                        "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_CENTER | DT_WORDBREAK,
+                    ));
+                } else {
+                    let row_h = px(54.0);
+                    let visible = ((list_h - px(12.0)) / row_h).max(1) as usize;
+                    let start = (st.notes_scroll as usize).min(st.notes.len().saturating_sub(1));
+                    for (slot, note) in st.notes.iter().enumerate().skip(start).take(visible) {
+                        let (idx, note) = (slot, note);
+                        let ry = list_top + px(6.0) + ((idx - start) as i32) * row_h;
+                        let r = RECT {
+                            left: content_x + px(22.0),
+                            top: ry,
+                            right: content_x + left_w - px(22.0),
+                            bottom: ry + row_h - px(6.0),
+                        };
+                        let selected = st.selected_note == Some(idx);
+                        let hovered = st.hover == Some(ClickTarget::NoteRow(idx));
+                        if selected || hovered {
+                            draw_round_card(
+                                pixels, w, h, r.left, r.top, r.right - r.left, r.bottom - r.top, 6.0 * s,
+                                if selected { (0x29, 0x22, 0x24) } else { (0x1D, 0x1D, 0x24) },
+                                if selected { (0xFF, 0x6B, 0x3D) } else { (0x2A, 0x2A, 0x34) },
+                            );
+                        }
+                        let meta = format!("{} · {}", format_relative_time(note.created_unix), note.source_app);
+                        text_ops.push(TextOp::new(
+                            RECT { left: r.left + px(10.0), top: r.top + px(6.0), right: r.right - px(8.0), bottom: r.top + px(26.0) },
+                            &note.content,
+                            "Segoe UI", px(12.5), FW_MEDIUM.0 as i32, rgb(0xF4, 0xF1, 0xEB),
+                            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        ));
+                        text_ops.push(TextOp::new(
+                            RECT { left: r.left + px(10.0), top: r.top + px(26.0), right: r.right - px(8.0), bottom: r.bottom - px(4.0) },
+                            &meta,
+                            "Segoe UI", px(11.0), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C),
+                            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        ));
+                        st.hit_boxes.push(HitBox { rect: r, target: ClickTarget::NoteRow(idx) });
+                    }
+                }
+
+                // Note buttons row
+                let nb_y = list_top + list_h + px(10.0);
+                let nb_gap = px(8.0);
+                let nb_w = ((left_w - px(32.0) - nb_gap * 2) / 3).max(px(64.0));
+                let copy_n = RECT { left: content_x + px(16.0), top: nb_y, right: content_x + px(16.0) + nb_w, bottom: nb_y + px(32.0) };
+                draw_button(pixels, w, h, &mut text_ops, &mut st.hit_boxes, s, copy_n, "Copy note", true, st.hover == Some(ClickTarget::CopyNote), ClickTarget::CopyNote);
+                let del_n = RECT { left: copy_n.right + nb_gap, top: nb_y, right: copy_n.right + nb_gap + nb_w, bottom: nb_y + px(32.0) };
+                draw_button(pixels, w, h, &mut text_ops, &mut st.hit_boxes, s, del_n, "Delete", false, st.hover == Some(ClickTarget::DeleteNote), ClickTarget::DeleteNote);
+                let clr_n = RECT { left: del_n.right + nb_gap, top: nb_y, right: content_x + left_w - px(16.0), bottom: nb_y + px(32.0) };
+                draw_button(pixels, w, h, &mut text_ops, &mut st.hit_boxes, s, clr_n, "Clear all", false, st.hover == Some(ClickTarget::ClearNotes), ClickTarget::ClearNotes);
+
+                // Markdown auto-append path field
+                let md_y = card_top + split_h - px(90.0);
+                text_ops.push(TextOp::new(
+                    RECT { left: content_x + px(18.0), top: md_y, right: content_x + left_w - px(18.0), bottom: md_y + px(20.0) },
+                    "Auto-append caught notes to Obsidian / Markdown file:",
+                    "Segoe UI", px(11.5), FW_MEDIUM.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                ));
+                draw_round_card(
+                    pixels, w, h, content_x + px(16.0), md_y + px(22.0), left_w - px(32.0), px(28.0), 6.0 * s,
+                    (0x23, 0x23, 0x29), (0x3D, 0x3D, 0x48),
+                );
+
+                // Right Card: Live Voice Macros
+                draw_round_card(
+                    pixels, w, h, right_x, card_top, right_w, split_h, 10.0 * s,
+                    (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
+                );
+                text_ops.push(TextOp::new(
+                    RECT { left: right_x + px(18.0), top: card_top + px(16.0), right: right_x + right_w - px(18.0), bottom: card_top + px(38.0) },
+                    "Live voice macros (trigger = expansion)",
+                    "Segoe UI", px(15.5), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
+                ));
+                text_ops.push(TextOp::new(
+                    RECT { left: right_x + px(18.0), top: card_top + px(38.0), right: right_x + right_w - px(18.0), bottom: card_top + px(84.0) },
+                    "Variables: {{date}}, {{time}}, {{datetime}}, {{clipboard}}, {{clipboard_list}}, {{git_branch}}, {{git_commit}}, {{app}}",
+                    "Segoe UI", px(11.5), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_WORDBREAK,
+                ));
+
+                let macros_h = (split_h - px(188.0)).max(px(120.0));
+                draw_round_card(
+                    pixels, w, h, right_x + px(16.0), card_top + px(88.0), right_w - px(32.0), macros_h + px(8.0), 7.0 * s,
+                    (0x23, 0x23, 0x29), (0x3D, 0x3D, 0x48),
+                );
+
+                let mbtn_y = card_top + px(108.0) + macros_h;
+                let save_m = RECT { left: right_x + px(18.0), top: mbtn_y, right: right_x + px(18.0) + px(154.0), bottom: mbtn_y + px(36.0) };
+                draw_button(pixels, w, h, &mut text_ops, &mut st.hit_boxes, s, save_m, "Save notes & macros", true, st.hover == Some(ClickTarget::SaveNotesMacros), ClickTarget::SaveNotesMacros);
+                let rst_m = RECT { left: save_m.right + px(10.0), top: mbtn_y, right: (save_m.right + px(142.0)).min(right_x + right_w - px(18.0)), bottom: mbtn_y + px(36.0) };
+                draw_button(pixels, w, h, &mut text_ops, &mut st.hit_boxes, s, rst_m, "Reset defaults", false, st.hover == Some(ClickTarget::ResetDefaultMacros), ClickTarget::ResetDefaultMacros);
+
+                text_ops.push(TextOp::new(
+                    RECT { left: content_x, top: card_top + split_h + px(10.0), right: content_x + content_w, bottom: h - px(8.0) },
+                    &st.feedback_msg,
+                    "Segoe UI", px(12.0), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                ));
+            }
+            NavPage::Smart => {
+                let card_h = (h - card_top - px(44.0)).max(px(460.0));
+                draw_round_card(
+                    pixels, w, h, content_x, card_top, content_w, card_h, 10.0 * s,
+                    (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
+                );
+                let inner_x = content_x + px(24.0);
+                let inner_w = content_w - px(48.0);
+
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: card_top + px(18.0), right: inner_x + inner_w, bottom: card_top + px(40.0) },
+                    "FlowLocal v3.0 local intelligence",
+                    "Segoe UI", px(16.5), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
+                ));
+
+                let toggles: [(u8, &str, bool); 11] = [
+                    (0, "Auto-context routing (Slack/Email/Code tone & search bar period trim)", st.draft_auto_context),
+                    (1, "Live workspace & window hotword injection (active repo & chat names)", st.draft_workspace_hotwords),
+                    (2, "Clipboard context boost (boost technical terms from clipboard into Peel)", st.draft_clipboard_context),
+                    (3, "Auto audio ducking via WASAPI (ducks music/video to 15% while speaking)", st.draft_audio_ducking),
+                    (4, "Live caption preview & dead-mic silence warning inside floating pill", st.draft_live_captions),
+                    (5, "Zero-focus Scratchpad Catch (save thoughts when no text box is focused)", st.draft_scratchpad_catch),
+                    (6, "Zero-effort self-learning (watch post-paste edits to auto-learn hotwords)", st.draft_self_learning),
+                    (7, "Auto-Incognito Privacy Vault (skip history in password managers & InPrivate)", st.draft_auto_incognito),
+                    (10, "Live voice macros (expand configured phrases & {{date}} / {{git_branch}})", st.draft_macros_enabled),
+                    (8, "Opt-in spoken \"scratch that\" (drops preceding clause mid-dictation)", st.draft_spoken_scratch),
+                    (9, "Opt-in spoken \"send it\" (presses Enter in chat & terminal apps only)", st.draft_spoken_send),
+                ];
+                let mut ty = card_top + px(48.0);
+                for (idx, label, checked) in toggles {
+                    draw_checkbox(
+                        pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                        inner_x, ty, label, checked,
+                        st.hover == Some(ClickTarget::ToggleSmart(idx)),
+                        ClickTarget::ToggleSmart(idx),
+                    );
+                    ty += px(31.0);
+                }
+
+                // Learned words summary strip
+                let learned_preview = if st.learned_words.is_empty() {
+                    "Auto-learned dictionary: 0 terms yet (edit any misheard word within 6s of pasting to teach Peel).".to_string()
+                } else {
+                    let top: Vec<&str> = st.learned_words.iter().take(8).map(|w| w.term.as_str()).collect();
+                    format!("Auto-learned ({}): {}", st.learned_words.len(), top.join(", "))
+                };
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: ty + px(6.0), right: inner_x + inner_w, bottom: ty + px(28.0) },
+                    &learned_preview,
+                    "Segoe UI", px(12.0), FW_NORMAL.0 as i32, rgb(0xFF, 0xB1, 0x8C), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                ));
+
+                let save_r = RECT {
+                    left: inner_x,
+                    top: ty + px(36.0),
+                    right: inner_x + px(164.0),
+                    bottom: ty + px(72.0),
+                };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    save_r, "Save smart features", true,
+                    st.hover == Some(ClickTarget::SaveSmart),
+                    ClickTarget::SaveSmart,
+                );
+                let clr_l = RECT {
+                    left: save_r.right + px(10.0),
+                    top: save_r.top,
+                    right: save_r.right + px(158.0),
+                    bottom: save_r.bottom,
+                };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    clr_l, "Clear learned words", false,
+                    st.hover == Some(ClickTarget::ClearLearnedWords),
+                    ClickTarget::ClearLearnedWords,
+                );
+                text_ops.push(TextOp::new(
+                    RECT { left: clr_l.right + px(14.0), top: save_r.top, right: inner_x + inner_w, bottom: save_r.bottom },
+                    &st.feedback_msg,
+                    "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                ));
+            }
             NavPage::Privacy => {
                 let card_h = px(360.0);
                 draw_round_card(
@@ -1951,15 +2464,21 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 let rows = [
                     ("Version", format!("v{CURRENT_VERSION} (Rust x64 native)")),
                     ("Status", st.status_line.clone()),
-                    ("ASR Engine", format!("Peel Listen 1 · {} · {} CPU threads", st.settings.model_variant.label(), st.settings.threads)),
+                    ("ASR Engine", format!("{} · {} CPU threads", st.settings.model_variant.label(), st.settings.threads)),
                     ("Cleanup Engine", cleanup_desc),
                     ("Microphone", st.settings.microphone.clone().unwrap_or_else(|| "Windows default input".into())),
-                    ("Boosted words", format!("{} hotword(s)", st.settings.hotwords.len())),
+                    ("Hotwords", format!("{} manual + {} auto-learned", st.settings.hotwords.len(), st.learned_words.len())),
+                    ("Scratchpad", format!("{} note(s) · {} voice macro(s)", st.notes.len(), st.settings.voice_macros.len())),
+                    ("Smart features", format!(
+                        "Context:{} · Ducking:{} · Captions:{} · Incognito:{}",
+                        if st.settings.auto_context_enabled { "On" } else { "Off" },
+                        if st.settings.audio_ducking_enabled { "On" } else { "Off" },
+                        if st.settings.live_captions_enabled { "On" } else { "Off" },
+                        if st.settings.auto_incognito_enabled { "On" } else { "Off" },
+                    )),
                     ("ASR models", models_dir().to_string_lossy().to_string()),
                     ("Cleanup models", cleanup_models_dir().to_string_lossy().to_string()),
-                    ("History database", app_data_dir().join("history.db").to_string_lossy().to_string()),
-                    ("Latency", avg_infer),
-                    ("Post-processing", post_desc),
+                    ("Latency", format!("{avg_infer} · {post_desc}")),
                 ];
                 let mut ry = card_top + px(56.0);
                 for (k, v) in rows {
@@ -2433,7 +2952,14 @@ unsafe extern "system" fn main_wnd_proc(
                             pcwstr(&face),
                         );
                         if !new_font.is_invalid() {
-                            for e in [st.edit_doubletap, st.edit_hotwords, st.edit_search, st.edit_transcript] {
+                            for e in [
+                                st.edit_doubletap,
+                                st.edit_hotwords,
+                                st.edit_search,
+                                st.edit_transcript,
+                                st.edit_md_path,
+                                st.edit_macros,
+                            ] {
                                 SendMessageW(e, WM_SETFONT, WPARAM(new_font.0 as usize), LPARAM(1));
                             }
                             let _ = DeleteObject(st.edit_font);
@@ -2522,11 +3048,15 @@ unsafe extern "system" fn main_wnd_proc(
             WM_MOUSEWHEEL => {
                 if !ptr.is_null() {
                     let st = &mut *ptr;
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                    let step = if delta < 0 { 1 } else { -1 };
                     if st.page == NavPage::History && !st.filtered_indices.is_empty() {
-                        let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-                        let step = if delta < 0 { 1 } else { -1 };
                         let max_scroll = st.filtered_indices.len().saturating_sub(1) as i32;
                         st.history_scroll = (st.history_scroll + step).clamp(0, max_scroll);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    } else if st.page == NavPage::NotesMacros && !st.notes.is_empty() {
+                        let max_scroll = st.notes.len().saturating_sub(1) as i32;
+                        st.notes_scroll = (st.notes_scroll + step).clamp(0, max_scroll);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }

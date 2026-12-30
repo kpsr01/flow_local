@@ -6,7 +6,8 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CLEARTYPE_QUALITY, CreateCompatibleDC, CreateDIBSection, CreateFontW, DIB_RGB_COLORS,
     DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-    FW_NORMAL, FW_SEMIBOLD, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -34,8 +35,13 @@ pub enum OverlayAction {
     StopRecording,
     CancelRecording,
     OpenApp,
+    OpenNotes,
     ExitApp,
     ShowMenu,
+    UndoLastPaste,
+    RerollRaw,
+    RerollTone,
+    RerollList,
     Moved(i32, i32),
 }
 
@@ -45,6 +51,13 @@ pub struct OverlaySnapshot {
     pub audio_level: f32,
     pub elapsed_secs: u64,
     pub tick: u32,
+    pub live_caption: String,
+    pub mic_silent: bool,
+    pub mic_clipping: bool,
+    pub incognito: bool,
+    pub can_reroll: bool,
+    pub reroll_tone_label: &'static str,
+    pub caught_note: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,6 +68,11 @@ enum HitRegion {
     CancelBtn,
     AcceptBtn,
     OpenAppBtn,
+    OpenNotesBtn,
+    UndoBtn,
+    RawBtn,
+    ToneBtn,
+    ListBtn,
 }
 
 struct InteractiveState {
@@ -66,12 +84,16 @@ struct InteractiveState {
     down_cursor: POINT,
     down_win: POINT,
     down_region: HitRegion,
-    // Hit boxes in window-client pixel coordinates updated on each render
     pill_rect: RECT,
     exit_rect: RECT,
     cancel_rect: RECT,
     accept_rect: RECT,
     open_app_rect: RECT,
+    open_notes_rect: RECT,
+    undo_rect: RECT,
+    raw_rect: RECT,
+    tone_rect: RECT,
+    list_rect: RECT,
     is_mini: bool,
     on_action: Box<dyn Fn(OverlayAction)>,
 }
@@ -148,6 +170,11 @@ impl OverlayWindow {
                 cancel_rect: RECT::default(),
                 accept_rect: RECT::default(),
                 open_app_rect: RECT::default(),
+                open_notes_rect: RECT::default(),
+                undo_rect: RECT::default(),
+                raw_rect: RECT::default(),
+                tone_rect: RECT::default(),
+                list_rect: RECT::default(),
                 is_mini: true,
                 on_action,
             });
@@ -173,6 +200,13 @@ impl OverlayWindow {
         self.anchor_bottom_y = anchor_bottom_y;
     }
 
+    pub fn is_hovered(&self) -> bool {
+        if self.state_ptr.is_null() {
+            return false;
+        }
+        unsafe { (*self.state_ptr).hovered }
+    }
+
     pub fn render(&mut self, snap: &OverlaySnapshot) {
         self.last_snap = Some(snap.clone());
         self.advance_waveform(snap);
@@ -180,18 +214,35 @@ impl OverlayWindow {
         let s = self.dpi_scale;
         let pad = (SHADOW_PAD as f32 * s).round() as i32;
 
-        // Exact warm-ember obsidian pill geometry matching original OverlayWindow.xaml
         let (pill_w, pill_h) = match &snap.state {
             DictationState::Idle => ((68.0 * s).round() as i32, (24.0 * s).round() as i32),
-            DictationState::Recording(_) => ((188.0 * s).round() as i32, (42.0 * s).round() as i32),
+            DictationState::Recording(_) => {
+                let base_w: f32 = if snap.mic_silent {
+                    258.0
+                } else if !snap.live_caption.is_empty() {
+                    let tail_chars = snap.live_caption.chars().count().min(34) as f32;
+                    (224.0 + tail_chars * 5.8).clamp(250.0, 420.0)
+                } else if snap.incognito {
+                    224.0
+                } else {
+                    188.0
+                };
+                ((base_w * s).round() as i32, (42.0 * s).round() as i32)
+            }
             DictationState::Transcribing => ((84.0 * s).round() as i32, (42.0 * s).round() as i32),
             DictationState::Initializing(msg) => {
                 let w = (120.0 + (msg.len().min(32) as f32) * 6.5).clamp(160.0, 290.0);
                 ((w * s).round() as i32, (42.0 * s).round() as i32)
             }
             DictationState::Done(msg) => {
-                let w = (74.0 + (msg.len().min(28) as f32) * 6.5).clamp(140.0, 250.0);
-                ((w * s).round() as i32, (42.0 * s).round() as i32)
+                if snap.can_reroll {
+                    ((368.0 * s).round() as i32, (42.0 * s).round() as i32)
+                } else if snap.caught_note {
+                    ((278.0 * s).round() as i32, (42.0 * s).round() as i32)
+                } else {
+                    let w = (74.0 + (msg.len().min(32) as f32) * 6.5).clamp(140.0, 270.0);
+                    ((w * s).round() as i32, (42.0 * s).round() as i32)
+                }
             }
             DictationState::Error(msg) => {
                 let w = (96.0 + (msg.len().min(34) as f32) * 6.3).clamp(170.0, 310.0);
@@ -225,49 +276,103 @@ impl OverlayWindow {
                 bottom: pad + pill_h,
             };
 
+            // Reset all interactive regions
+            st.exit_rect = RECT::default();
+            st.cancel_rect = RECT::default();
+            st.accept_rect = RECT::default();
+            st.open_app_rect = RECT::default();
+            st.open_notes_rect = RECT::default();
+            st.undo_rect = RECT::default();
+            st.raw_rect = RECT::default();
+            st.tone_rect = RECT::default();
+            st.list_rect = RECT::default();
+
             let btn_sz = (26.0 * s).round() as i32;
             let btn_y = pad + (pill_h - btn_sz) / 2;
             let exit_sz = (16.0 * s).round() as i32;
-            st.exit_rect = if st.is_mini && st.hovered {
-                RECT {
+            if st.is_mini && st.hovered {
+                st.exit_rect = RECT {
                     left: pad + pill_w - exit_sz / 2 - (2.0 * s) as i32,
                     top: pad - exit_sz / 2 + (2.0 * s) as i32,
                     right: pad + pill_w + exit_sz / 2 - (2.0 * s) as i32,
                     bottom: pad + exit_sz / 2 + (2.0 * s) as i32,
-                }
-            } else {
-                RECT::default()
-            };
+                };
+            }
 
-            if matches!(snap.state, DictationState::Recording(_)) {
-                let inset = (9.0 * s).round() as i32;
-                st.cancel_rect = RECT {
-                    left: pad + inset,
-                    top: btn_y,
-                    right: pad + inset + btn_sz,
-                    bottom: btn_y + btn_sz,
-                };
-                st.accept_rect = RECT {
-                    left: pad + pill_w - inset - btn_sz,
-                    top: btn_y,
-                    right: pad + pill_w - inset,
-                    bottom: btn_y + btn_sz,
-                };
-                st.open_app_rect = RECT::default();
-            } else if matches!(snap.state, DictationState::Error(_)) {
-                let inset = (9.0 * s).round() as i32;
-                st.open_app_rect = RECT {
-                    left: pad + pill_w - inset - btn_sz,
-                    top: btn_y,
-                    right: pad + pill_w - inset,
-                    bottom: btn_y + btn_sz,
-                };
-                st.cancel_rect = RECT::default();
-                st.accept_rect = RECT::default();
-            } else {
-                st.cancel_rect = RECT::default();
-                st.accept_rect = RECT::default();
-                st.open_app_rect = RECT::default();
+            match &snap.state {
+                DictationState::Recording(_) => {
+                    let inset = (9.0 * s).round() as i32;
+                    st.cancel_rect = RECT {
+                        left: pad + inset,
+                        top: btn_y,
+                        right: pad + inset + btn_sz,
+                        bottom: btn_y + btn_sz,
+                    };
+                    st.accept_rect = RECT {
+                        left: pad + pill_w - inset - btn_sz,
+                        top: btn_y,
+                        right: pad + pill_w - inset,
+                        bottom: btn_y + btn_sz,
+                    };
+                }
+                DictationState::Done(_) if snap.can_reroll => {
+                    let chip_h = (24.0 * s).round() as i32;
+                    let chip_y = pad + (pill_h - chip_h) / 2;
+                    let gap = (5.0 * s).round() as i32;
+                    let right_edge = pad + pill_w - (10.0 * s).round() as i32;
+
+                    let list_w = (40.0 * s).round() as i32;
+                    let tone_w = (58.0 * s).round() as i32;
+                    let raw_w = (42.0 * s).round() as i32;
+                    let undo_w = (46.0 * s).round() as i32;
+
+                    st.list_rect = RECT {
+                        left: right_edge - list_w,
+                        top: chip_y,
+                        right: right_edge,
+                        bottom: chip_y + chip_h,
+                    };
+                    st.tone_rect = RECT {
+                        left: st.list_rect.left - gap - tone_w,
+                        top: chip_y,
+                        right: st.list_rect.left - gap,
+                        bottom: chip_y + chip_h,
+                    };
+                    st.raw_rect = RECT {
+                        left: st.tone_rect.left - gap - raw_w,
+                        top: chip_y,
+                        right: st.tone_rect.left - gap,
+                        bottom: chip_y + chip_h,
+                    };
+                    st.undo_rect = RECT {
+                        left: st.raw_rect.left - gap - undo_w,
+                        top: chip_y,
+                        right: st.raw_rect.left - gap,
+                        bottom: chip_y + chip_h,
+                    };
+                }
+                DictationState::Done(_) if snap.caught_note => {
+                    let chip_h = (24.0 * s).round() as i32;
+                    let chip_y = pad + (pill_h - chip_h) / 2;
+                    let right_edge = pad + pill_w - (10.0 * s).round() as i32;
+                    let notes_w = (56.0 * s).round() as i32;
+                    st.open_notes_rect = RECT {
+                        left: right_edge - notes_w,
+                        top: chip_y,
+                        right: right_edge,
+                        bottom: chip_y + chip_h,
+                    };
+                }
+                DictationState::Error(_) => {
+                    let inset = (9.0 * s).round() as i32;
+                    st.open_app_rect = RECT {
+                        left: pad + pill_w - inset - btn_sz,
+                        top: btn_y,
+                        right: pad + pill_w - inset,
+                        bottom: btn_y + btn_sz,
+                    };
+                }
+                _ => {}
             }
 
             paint_overlay(
@@ -384,8 +489,14 @@ unsafe fn paint_overlay(
         pixels.fill(0);
 
         let radius = (14.0 * s).min(pill_h as f32 / 2.0);
+        let border_col = if snap.incognito && matches!(snap.state, DictationState::Recording(_)) {
+            (0x7C, 0x93, 0xFF, 0xC8) // subtle privacy indigo outline while incognito
+        } else if snap.mic_silent && matches!(snap.state, DictationState::Recording(_)) {
+            (0xFF, 0xB3, 0x5C, 0xD8) // amber outline on dead mic warning
+        } else {
+            (0xFF, 0x6B, 0x3D, 0xB3) // signature warm ember
+        };
 
-        // Soft obsidian drop shadow + pill body (#F2151518) + warm ember border (#B3FF6B3D)
         draw_pill_with_shadow(
             pixels,
             win_w,
@@ -396,15 +507,14 @@ unsafe fn paint_overlay(
             pill_h as f32,
             radius,
             (0x15, 0x15, 0x18, 0xF2),
-            (0xFF, 0x6B, 0x3D, 0xB3),
+            border_col,
             s,
         );
 
-        let mut text_draws: Vec<(RECT, String, &'static str, i32, bool, COLORREF, u32)> = Vec::new();
+        let mut text_draws: Vec<(RECT, String, &'static str, i32, i32, COLORREF, u32)> = Vec::new();
 
         match &snap.state {
             DictationState::Idle => {
-                // Resting Mini pill: clean ember-outlined obsidian capsule + tiny hover X exit
                 if st.hovered && st.exit_rect.right > st.exit_rect.left {
                     let cx = (st.exit_rect.left + st.exit_rect.right) as f32 * 0.5;
                     let cy = (st.exit_rect.top + st.exit_rect.bottom) as f32 * 0.5;
@@ -435,7 +545,7 @@ unsafe fn paint_overlay(
                 let cy = (st.cancel_rect.top + st.cancel_rect.bottom) as f32 * 0.5;
                 draw_x_glyph(pixels, win_w, win_h, cx, cy, 4.2 * s, (0xC8, 0xC4, 0xBC, 0xFF));
 
-                // Right Accept/Finish circle button (Warm Ember #FF7C48 + dark check)
+                // Right Accept/Finish circle button
                 draw_round_btn(
                     pixels,
                     win_w,
@@ -451,7 +561,7 @@ unsafe fn paint_overlay(
                 let ay = (st.accept_rect.top + st.accept_rect.bottom) as f32 * 0.5;
                 draw_check_glyph(pixels, win_w, win_h, ax, ay, 4.8 * s, (0x23, 0x11, 0x08, 0xFF));
 
-                // Center: 5 ember waveform bars + mono duration
+                // 5 animated waveform bars
                 let bar_w = (3.5 * s).max(2.5);
                 let bar_gap = 3.0 * s;
                 let total_bars_w = 5.0 * bar_w + 4.0 * bar_gap;
@@ -462,7 +572,13 @@ unsafe fn paint_overlay(
                     let bh = (bh_dip * s).clamp(3.5 * s, 18.0 * s);
                     let bx = content_left + i as f32 * (bar_w + bar_gap);
                     let by = mid_y - bh * 0.5;
-                    let col = if i == 2 {
+                    let col = if snap.mic_clipping {
+                        (0xFF, 0x4D, 0x4D, 0xFF)
+                    } else if snap.mic_silent {
+                        (0x88, 0x84, 0x7E, 0xD0)
+                    } else if snap.incognito {
+                        (0x8A, 0xA0, 0xFF, 0xFF)
+                    } else if i == 2 {
                         (0xFF, 0x85, 0x5F, 0xFF)
                     } else {
                         (0xFF, 0x6B, 0x3D, 0xFF)
@@ -470,26 +586,73 @@ unsafe fn paint_overlay(
                     draw_capsule_over(pixels, win_w, win_h, bx, by, bar_w, bh, col);
                 }
 
-                let mins = snap.elapsed_secs / 60;
-                let secs = snap.elapsed_secs % 60;
-                let time_rect = RECT {
-                    left: (content_left + total_bars_w + 8.0 * s).round() as i32,
-                    top: pad,
-                    right: st.accept_rect.left - (6.0 * s).round() as i32,
-                    bottom: pad + pill_h,
-                };
-                text_draws.push((
-                    time_rect,
-                    format!("{mins}:{secs:02}"),
-                    "Cascadia Mono",
-                    (-11.5 * s).round() as i32,
-                    false,
-                    rgb_to_colorref(0xA8, 0xA4, 0x9C),
-                    (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0,
-                ));
+                let text_left = (content_left + total_bars_w + 8.0 * s).round() as i32;
+                let text_right = st.accept_rect.left - (8.0 * s).round() as i32;
+
+                if snap.mic_silent {
+                    text_draws.push((
+                        RECT { left: text_left, top: pad, right: text_right, bottom: pad + pill_h },
+                        "Mic silent?".to_string(),
+                        "Segoe UI",
+                        (-11.5 * s).round() as i32,
+                        FW_SEMIBOLD.0 as i32,
+                        rgb_to_colorref(0xFF, 0xB3, 0x5C),
+                        (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0,
+                    ));
+                } else {
+                    let mins = snap.elapsed_secs / 60;
+                    let secs = snap.elapsed_secs % 60;
+                    let timer_w = (36.0 * s).round() as i32;
+                    text_draws.push((
+                        RECT {
+                            left: text_left,
+                            top: pad,
+                            right: (text_left + timer_w).min(text_right),
+                            bottom: pad + pill_h,
+                        },
+                        format!("{mins}:{secs:02}"),
+                        "Cascadia Mono",
+                        (-11.0 * s).round() as i32,
+                        FW_NORMAL.0 as i32,
+                        rgb_to_colorref(0xA8, 0xA4, 0x9C),
+                        (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0,
+                    ));
+
+                    if !snap.live_caption.is_empty() && text_right > text_left + timer_w + (10.0 * s) as i32 {
+                        let tail = tail_caption(&snap.live_caption, 34);
+                        text_draws.push((
+                            RECT {
+                                left: text_left + timer_w + (6.0 * s).round() as i32,
+                                top: pad,
+                                right: text_right,
+                                bottom: pad + pill_h,
+                            },
+                            tail,
+                            "Segoe UI",
+                            (-11.5 * s).round() as i32,
+                            FW_NORMAL.0 as i32,
+                            rgb_to_colorref(0xE8, 0xE4, 0xDC),
+                            (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0,
+                        ));
+                    } else if snap.incognito && text_right > text_left + timer_w + (6.0 * s) as i32 {
+                        text_draws.push((
+                            RECT {
+                                left: text_left + timer_w + (4.0 * s).round() as i32,
+                                top: pad,
+                                right: text_right,
+                                bottom: pad + pill_h,
+                            },
+                            "Priv".to_string(),
+                            "Segoe UI",
+                            (-10.5 * s).round() as i32,
+                            FW_SEMIBOLD.0 as i32,
+                            rgb_to_colorref(0x8A, 0xA0, 0xFF),
+                            (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0,
+                        ));
+                    }
+                }
             }
             DictationState::Transcribing => {
-                // 3 warm-gray staggered pulsing thinking dots (#A8A49C)
                 let cx = pad as f32 + pill_w as f32 * 0.5;
                 let cy = pad as f32 + pill_h as f32 * 0.5;
                 let spacing = 11.0 * s;
@@ -514,30 +677,123 @@ unsafe fn paint_overlay(
                     truncate(msg, 34),
                     "Segoe UI",
                     (-12.5 * s).round() as i32,
-                    true,
+                    FW_SEMIBOLD.0 as i32,
                     rgb_to_colorref(0xF2, 0xF0, 0xEC),
                     (DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0,
                 ));
             }
             DictationState::Done(msg) => {
-                let ix = pad as f32 + 20.0 * s;
+                let ix = pad as f32 + 18.0 * s;
                 let iy = pad as f32 + pill_h as f32 * 0.5;
-                draw_check_glyph(pixels, win_w, win_h, ix, iy, 5.0 * s, (0x4C, 0xC3, 0x8A, 0xFF));
-                let rect = RECT {
-                    left: pad + (34.0 * s).round() as i32,
-                    top: pad,
-                    right: pad + pill_w - (12.0 * s).round() as i32,
-                    bottom: pad + pill_h,
+                let glyph_col = if snap.caught_note {
+                    (0xFF, 0xB1, 0x8C, 0xFF)
+                } else {
+                    (0x4C, 0xC3, 0x8A, 0xFF)
                 };
-                text_draws.push((
-                    rect,
-                    truncate(msg, 28),
-                    "Segoe UI",
-                    (-12.5 * s).round() as i32,
-                    true,
-                    rgb_to_colorref(0xF2, 0xF0, 0xEC),
-                    (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0,
-                ));
+                draw_check_glyph(pixels, win_w, win_h, ix, iy, 4.8 * s, glyph_col);
+
+                if snap.can_reroll {
+                    let lbl_rect = RECT {
+                        left: pad + (30.0 * s).round() as i32,
+                        top: pad,
+                        right: st.undo_rect.left - (6.0 * s).round() as i32,
+                        bottom: pad + pill_h,
+                    };
+                    text_draws.push((
+                        lbl_rect,
+                        truncate(msg, 18),
+                        "Segoe UI",
+                        (-11.5 * s).round() as i32,
+                        FW_SEMIBOLD.0 as i32,
+                        rgb_to_colorref(0xF2, 0xF0, 0xEC),
+                        (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0,
+                    ));
+
+                    let chips = [
+                        (st.undo_rect, "Undo", HitRegion::UndoBtn, false),
+                        (st.raw_rect, "Raw", HitRegion::RawBtn, false),
+                        (st.tone_rect, snap.reroll_tone_label, HitRegion::ToneBtn, true),
+                        (st.list_rect, "List", HitRegion::ListBtn, false),
+                    ];
+                    for (rect, label, region, accent_border) in chips {
+                        let hovered = st.hover_region == region;
+                        let bg = if hovered {
+                            (0x3A, 0x36, 0x42, 0xF2)
+                        } else if accent_border {
+                            (0x2B, 0x22, 0x20, 0xEA)
+                        } else {
+                            (0x24, 0x24, 0x2C, 0xE6)
+                        };
+                        draw_chip_pill(pixels, win_w, win_h, rect, 6.0 * s, bg);
+                        text_draws.push((
+                            rect,
+                            label.to_string(),
+                            "Segoe UI",
+                            (-10.8 * s).round() as i32,
+                            FW_MEDIUM.0 as i32,
+                            if accent_border {
+                                rgb_to_colorref(0xFF, 0xB1, 0x8C)
+                            } else {
+                                rgb_to_colorref(0xE8, 0xE4, 0xDC)
+                            },
+                            (DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0,
+                        ));
+                    }
+                } else if snap.caught_note {
+                    let lbl_rect = RECT {
+                        left: pad + (30.0 * s).round() as i32,
+                        top: pad,
+                        right: st.open_notes_rect.left - (8.0 * s).round() as i32,
+                        bottom: pad + pill_h,
+                    };
+                    text_draws.push((
+                        lbl_rect,
+                        truncate(msg, 28),
+                        "Segoe UI",
+                        (-11.8 * s).round() as i32,
+                        FW_SEMIBOLD.0 as i32,
+                        rgb_to_colorref(0xF2, 0xF0, 0xEC),
+                        (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0,
+                    ));
+                    let hovered = st.hover_region == HitRegion::OpenNotesBtn;
+                    draw_chip_pill(
+                        pixels,
+                        win_w,
+                        win_h,
+                        st.open_notes_rect,
+                        6.0 * s,
+                        if hovered {
+                            (0xFF, 0x85, 0x5F, 0xFF)
+                        } else {
+                            (0xFF, 0x7C, 0x48, 0xFF)
+                        },
+                    );
+                    text_draws.push((
+                        st.open_notes_rect,
+                        "Notes".to_string(),
+                        "Segoe UI",
+                        (-11.0 * s).round() as i32,
+                        FW_SEMIBOLD.0 as i32,
+                        rgb_to_colorref(0x23, 0x11, 0x08),
+                        (DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0,
+                    ));
+                } else {
+                    let rect = RECT {
+                        left: pad + (34.0 * s).round() as i32,
+                        top: pad,
+                        right: pad + pill_w - (12.0 * s).round() as i32,
+                        bottom: pad + pill_h,
+                    };
+                    text_draws.push((
+                        rect,
+                        truncate(msg, 30),
+                        "Segoe UI",
+                        (-12.5 * s).round() as i32,
+                        FW_SEMIBOLD.0 as i32,
+                        rgb_to_colorref(0xF2, 0xF0, 0xEC),
+                        (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0,
+                    ));
+                }
             }
             DictationState::Error(msg) => {
                 let ix = pad as f32 + 18.0 * s;
@@ -564,8 +820,8 @@ unsafe fn paint_overlay(
                     rect,
                     truncate(msg, 34),
                     "Segoe UI",
-                    (-12.0 * s).round() as i32,
-                    true,
+                    (-12.5 * s).round() as i32,
+                    FW_SEMIBOLD.0 as i32,
                     rgb_to_colorref(0xF2, 0xF0, 0xEC),
                     (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0,
                 ));
@@ -574,7 +830,7 @@ unsafe fn paint_overlay(
                     "\u{E713}".to_string(),
                     "Segoe Fluent Icons",
                     (-11.0 * s).round() as i32,
-                    false,
+                    FW_NORMAL.0 as i32,
                     rgb_to_colorref(0xC8, 0xC4, 0xBC),
                     (DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0,
                 ));
@@ -585,14 +841,14 @@ unsafe fn paint_overlay(
             let saved_alpha: Vec<u8> = pixels.iter().map(|&p| (p >> 24) as u8).collect();
             let saved_pixels: Vec<u32> = pixels.to_vec();
             SetBkMode(mem_dc, TRANSPARENT);
-            for (mut rect, text, face, height, bold, color, flags) in text_draws {
+            for (mut rect, text, face, height, weight, color, flags) in text_draws {
                 let face_w = to_wide(face);
                 let font = CreateFontW(
                     height,
                     0,
                     0,
                     0,
-                    if bold { FW_SEMIBOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
+                    weight,
                     0,
                     0,
                     0,
@@ -748,6 +1004,44 @@ fn draw_pill_with_shadow(
                         );
                     }
                 }
+            }
+        }
+    }
+}
+
+fn draw_chip_pill(
+    pixels: &mut [u32],
+    w: i32,
+    h: i32,
+    rect: RECT,
+    radius: f32,
+    color: (u8, u8, u8, u8),
+) {
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    let rx = rect.left as f32;
+    let ry = rect.top as f32;
+    let rw = (rect.right - rect.left) as f32;
+    let rh = (rect.bottom - rect.top) as f32;
+    let r = radius.min(rw * 0.5).min(rh * 0.5);
+    let x0 = (rect.left - 1).max(0);
+    let x1 = (rect.right + 1).min(w - 1);
+    let y0 = (rect.top - 1).max(0);
+    let y1 = (rect.bottom + 1).min(h - 1);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let d = sdf_round_rect(x as f32 + 0.5, y as f32 + 0.5, rx, ry, rw, rh, r);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let idx = (y * w + x) as usize;
+                pixels[idx] = blend_over(
+                    pixels[idx],
+                    color.0,
+                    color.1,
+                    color.2,
+                    (color.3 as f32 * cov) as u8,
+                );
             }
         }
     }
@@ -913,6 +1207,16 @@ fn hit_test(st: &InteractiveState, x: i32, y: i32) -> HitRegion {
         HitRegion::CancelBtn
     } else if pt_in_rect(x, y, st.accept_rect) {
         HitRegion::AcceptBtn
+    } else if pt_in_rect(x, y, st.undo_rect) {
+        HitRegion::UndoBtn
+    } else if pt_in_rect(x, y, st.raw_rect) {
+        HitRegion::RawBtn
+    } else if pt_in_rect(x, y, st.tone_rect) {
+        HitRegion::ToneBtn
+    } else if pt_in_rect(x, y, st.list_rect) {
+        HitRegion::ListBtn
+    } else if pt_in_rect(x, y, st.open_notes_rect) {
+        HitRegion::OpenNotesBtn
     } else if pt_in_rect(x, y, st.open_app_rect) {
         HitRegion::OpenAppBtn
     } else if st.is_mini && pt_in_rect(x, y, st.pill_rect) {
@@ -929,6 +1233,18 @@ fn truncate(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+fn tail_caption(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        trimmed.to_string()
+    } else {
+        let skip = count.saturating_sub(max_chars.saturating_sub(1));
+        let tail: String = trimmed.chars().skip(skip).collect();
+        format!("…{}", tail.trim_start())
     }
 }
 
@@ -984,7 +1300,6 @@ unsafe extern "system" fn overlay_wnd_proc(
                         st.hovered = true;
                         st.hover_region = hit_test(st, lx, ly);
                         if !prev_hovered || prev_region != st.hover_region {
-                            // Trigger lightweight repaint via Moved/hover notification handled in main timer
                             (st.on_action)(OverlayAction::Moved(i32::MIN, i32::MIN));
                         }
                     }
@@ -1047,6 +1362,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                                     HitRegion::CancelBtn => (st.on_action)(OverlayAction::CancelRecording),
                                     HitRegion::AcceptBtn => (st.on_action)(OverlayAction::StopRecording),
                                     HitRegion::OpenAppBtn => (st.on_action)(OverlayAction::OpenApp),
+                                    HitRegion::OpenNotesBtn => (st.on_action)(OverlayAction::OpenNotes),
+                                    HitRegion::UndoBtn => (st.on_action)(OverlayAction::UndoLastPaste),
+                                    HitRegion::RawBtn => (st.on_action)(OverlayAction::RerollRaw),
+                                    HitRegion::ToneBtn => (st.on_action)(OverlayAction::RerollTone),
+                                    HitRegion::ListBtn => (st.on_action)(OverlayAction::RerollList),
                                     HitRegion::None => {}
                                 }
                             }

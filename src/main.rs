@@ -169,10 +169,10 @@ fn main() {
         return;
     }
 
-    let background_only = args
+    let open_main = args
         .iter()
-        .any(|a| a.eq_ignore_ascii_case("--background"));
-    run_app(!background_only);
+        .any(|a| a.eq_ignore_ascii_case("--open") || a.eq_ignore_ascii_case("--show"));
+    run_app(open_main);
 }
 
 fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -338,13 +338,11 @@ fn run_app(show_main_on_start: bool) {
         let mutex_name = to_wide("Local\\FlowLocalSingleInstance");
         let _mutex = CreateMutexW(None, true, pcwstr(&mutex_name));
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if show_main_on_start {
-                let cls = to_wide(HOST_CLASS);
-                if let Ok(existing) = FindWindowExW(HWND_MESSAGE, None, pcwstr(&cls), None)
-                    && !existing.is_invalid()
-                {
-                    let _ = PostMessageW(existing, WM_SHOW_MAIN, WPARAM(0), LPARAM(0));
-                }
+            let cls = to_wide(HOST_CLASS);
+            if let Ok(existing) = FindWindowExW(HWND_MESSAGE, None, pcwstr(&cls), None)
+                && !existing.is_invalid()
+            {
+                let _ = PostMessageW(existing, WM_SHOW_MAIN, WPARAM(0), LPARAM(0));
             }
             return;
         }

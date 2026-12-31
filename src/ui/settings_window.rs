@@ -1,11 +1,13 @@
 use crate::audio::list_input_devices;
 use crate::cleanup::LLAMA_CPP_RELEASE;
+use crate::denoiser::voice_profile_duration_secs;
 use crate::history::{
     HistoryEntry, HistoryStats, LearnedWord, ScratchpadNote, count_words, format_relative_time,
 };
 use crate::settings::{
     AppSettings, CleanupContext, CleanupModel, CleanupStructure, CleanupStyling, ModelVariant,
-    VoiceMacro, app_data_dir, cleanup_models_dir, default_voice_macros, models_dir,
+    VoiceIsolationMode, VoiceMacro, app_data_dir, cleanup_models_dir, default_voice_macros,
+    models_dir,
 };
 use crate::ui::{pcwstr, to_wide};
 use crate::update::CURRENT_VERSION;
@@ -132,6 +134,8 @@ pub enum SettingsUiEvent {
     DeleteNote(i64),
     ClearNotes,
     ClearLearnedWords,
+    EnrollVoice,
+    ClearVoiceProfile,
     CheckForUpdates,
 }
 
@@ -145,6 +149,11 @@ enum ClickTarget {
     ResetShortcut,
     ToggleFollowDefaultMic,
     SelectMic(usize),
+    SelectVoiceIsolation(VoiceIsolationMode),
+    ToggleSoftVoiceBoost,
+    ToggleWhisperRawMic,
+    EnrollVoice,
+    ClearVoiceProfile,
     RefreshMics,
     OpenSoundSettings,
     SelectModel(ModelVariant),
@@ -198,6 +207,10 @@ struct WindowState {
     draft_context: CleanupContext,
     draft_cleanup_idle_secs: u64,
     draft_retention_days: u32,
+    // Neural Voice Isolation drafts
+    draft_voice_isolation: VoiceIsolationMode,
+    draft_soft_voice_boost: bool,
+    draft_whisper_raw_mic: bool,
     // v3.0 Smart drafts
     draft_auto_context: bool,
     draft_workspace_hotwords: bool,
@@ -308,6 +321,18 @@ impl SettingsWindow {
         unsafe {
             let st = &mut *self.state_ptr;
             st.page = NavPage::Updates;
+            layout_native_edits(st);
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    pub fn navigate_to_microphone(&mut self) {
+        if self.state_ptr.is_null() || !unsafe { IsWindow(self.hwnd).as_bool() } {
+            return;
+        }
+        unsafe {
+            let st = &mut *self.state_ptr;
+            st.page = NavPage::Microphone;
             layout_native_edits(st);
             let _ = InvalidateRect(self.hwnd, None, false);
         }
@@ -479,6 +504,9 @@ impl SettingsWindow {
                 draft_context: settings.cleanup_context,
                 draft_cleanup_idle_secs: settings.cleanup_idle_unload_secs,
                 draft_retention_days: settings.retention_days,
+                draft_voice_isolation: settings.voice_isolation,
+                draft_soft_voice_boost: settings.soft_voice_boost,
+                draft_whisper_raw_mic: settings.whisper_raw_mic,
                 draft_auto_context: settings.auto_context_enabled,
                 draft_workspace_hotwords: settings.workspace_hotwords_enabled,
                 draft_clipboard_context: settings.clipboard_context_enabled,
@@ -575,6 +603,9 @@ impl WindowState {
         self.draft_context = settings.cleanup_context;
         self.draft_cleanup_idle_secs = settings.cleanup_idle_unload_secs;
         self.draft_retention_days = settings.retention_days;
+        self.draft_voice_isolation = settings.voice_isolation;
+        self.draft_soft_voice_boost = settings.soft_voice_boost;
+        self.draft_whisper_raw_mic = settings.whisper_raw_mic;
         self.draft_auto_context = settings.auto_context_enabled;
         self.draft_workspace_hotwords = settings.workspace_hotwords_enabled;
         self.draft_clipboard_context = settings.clipboard_context_enabled;
@@ -730,6 +761,10 @@ impl WindowState {
             },
             overlay_left: self.settings.overlay_left,
             overlay_top: self.settings.overlay_top,
+            voice_isolation: self.draft_voice_isolation,
+            soft_voice_boost: self.draft_soft_voice_boost,
+            whisper_mode: self.settings.whisper_mode,
+            whisper_raw_mic: self.draft_whisper_raw_mic,
             auto_context_enabled: self.draft_auto_context,
             workspace_hotwords_enabled: self.draft_workspace_hotwords,
             clipboard_context_enabled: self.draft_clipboard_context,
@@ -806,6 +841,42 @@ impl WindowState {
                     self.feedback_msg = format!("Pinned microphone: {name}");
                     (self.on_event)(SettingsUiEvent::Save(updated));
                 }
+            }
+            ClickTarget::SelectVoiceIsolation(mode) => {
+                self.draft_voice_isolation = mode;
+                let updated = self.build_updated_settings();
+                self.feedback_msg = format!("Voice isolation set to {}.", updated.voice_isolation.label());
+                (self.on_event)(SettingsUiEvent::Save(updated));
+            }
+            ClickTarget::ToggleSoftVoiceBoost => {
+                self.draft_soft_voice_boost = !self.draft_soft_voice_boost;
+                let updated = self.build_updated_settings();
+                self.feedback_msg = if updated.soft_voice_boost {
+                    "Soft-voice boost (+24 dB post-isolation AGC) enabled.".into()
+                } else {
+                    "Soft-voice boost disabled.".into()
+                };
+                (self.on_event)(SettingsUiEvent::Save(updated));
+            }
+            ClickTarget::ToggleWhisperRawMic => {
+                self.draft_whisper_raw_mic = !self.draft_whisper_raw_mic;
+                let updated = self.build_updated_settings();
+                self.feedback_msg = if updated.whisper_raw_mic {
+                    "WASAPI RAW bypass enabled (disables Windows array beamforming).".into()
+                } else {
+                    "Using Windows default mic array beamforming (recommended on laptops).".into()
+                };
+                (self.on_event)(SettingsUiEvent::Save(updated));
+            }
+            ClickTarget::EnrollVoice => {
+                self.feedback_msg = if self.draft_voice_isolation == VoiceIsolationMode::PrivateWhisper {
+                    "Whisper now for 6 seconds without voicing."
+                } else { "Speak softly for 6 seconds, as you would at your desk." }.into();
+                (self.on_event)(SettingsUiEvent::EnrollVoice);
+            }
+            ClickTarget::ClearVoiceProfile => {
+                self.feedback_msg = "Check the profile status above.".into();
+                (self.on_event)(SettingsUiEvent::ClearVoiceProfile);
             }
             ClickTarget::RefreshMics => {
                 self.mic_names = list_input_devices();
@@ -1516,7 +1587,7 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                     "Segoe UI", px(24.0), FW_SEMIBOLD.0 as i32, rgb(0xFF, 0xB1, 0x8C), DT_LEFT | DT_SINGLELINE,
                 ));
                 let hero_sub = format!(
-                    "Hold to talk · release to insert · Escape to cancel · Active: Peel {} + {}",
+                    "Hold to talk · release to insert · Escape to cancel · Active: {} + {}",
                     st.settings.model_variant.label(),
                     st.settings.cleanup_model.label()
                 );
@@ -1632,8 +1703,8 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 ));
             }
             NavPage::Microphone => {
-                let list_h = (st.mic_names.len().clamp(1, 6) as i32) * px(40.0);
-                let card_h = px(200.0) + list_h;
+                let list_h = (st.mic_names.len().clamp(1, 4) as i32) * px(36.0);
+                let card_h = px(158.0) + list_h;
                 draw_round_card(
                     pixels, w, h, content_x, card_top, content_w, card_h, 10.0 * s,
                     (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
@@ -1641,34 +1712,34 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 let inner_x = content_x + px(24.0);
                 let inner_w = content_w - px(48.0);
                 text_ops.push(TextOp::new(
-                    RECT { left: inner_x, top: card_top + px(22.0), right: inner_x + inner_w, bottom: card_top + px(46.0) },
+                    RECT { left: inner_x, top: card_top + px(16.0), right: inner_x + inner_w, bottom: card_top + px(38.0) },
                     "Recording input",
-                    "Segoe UI", px(17.0), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
+                    "Segoe UI", px(16.0), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
                 ));
                 draw_checkbox(
                     pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
-                    inner_x, card_top + px(60.0),
+                    inner_x, card_top + px(48.0),
                     "Follow the Windows default input device",
                     st.draft_follow_default_mic,
                     st.hover == Some(ClickTarget::ToggleFollowDefaultMic),
                     ClickTarget::ToggleFollowDefaultMic,
                 );
 
-                let mut row_y = card_top + px(98.0);
+                let mut row_y = card_top + px(82.0);
                 if st.mic_names.is_empty() {
                     text_ops.push(TextOp::new(
-                        RECT { left: inner_x, top: row_y, right: inner_x + inner_w, bottom: row_y + px(30.0) },
+                        RECT { left: inner_x, top: row_y, right: inner_x + inner_w, bottom: row_y + px(28.0) },
                         "No active recording devices found.",
                         "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                     ));
-                    row_y += px(40.0);
+                    row_y += px(36.0);
                 } else {
-                    for (idx, name) in st.mic_names.iter().take(6).enumerate() {
+                    for (idx, name) in st.mic_names.iter().take(4).enumerate() {
                         let r = RECT {
                             left: inner_x,
                             top: row_y,
                             right: inner_x + inner_w,
-                            bottom: row_y + px(34.0),
+                            bottom: row_y + px(30.0),
                         };
                         let selected = !st.draft_follow_default_mic && st.draft_mic.as_deref() == Some(name.as_str());
                         let hovered = st.hover == Some(ClickTarget::SelectMic(idx));
@@ -1680,33 +1751,146 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                         text_ops.push(TextOp::new(
                             RECT { left: r.left + px(14.0), top: r.top, right: r.right - px(14.0), bottom: r.bottom },
                             name,
-                            "Segoe UI", px(13.0), FW_NORMAL.0 as i32,
+                            "Segoe UI", px(12.5), FW_NORMAL.0 as i32,
                             if selected { rgb(0xFF, 0xB1, 0x8C) } else { rgb(0xF2, 0xF0, 0xEC) },
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                         ));
                         st.hit_boxes.push(HitBox { rect: r, target: ClickTarget::SelectMic(idx) });
-                        row_y += px(40.0);
+                        row_y += px(36.0);
                     }
                 }
 
-                let ref_r = RECT { left: inner_x, top: row_y + px(10.0), right: inner_x + px(140.0), bottom: row_y + px(46.0) };
+                let ref_r = RECT { left: inner_x, top: row_y + px(6.0), right: inner_x + px(138.0), bottom: row_y + px(38.0) };
                 draw_button(
                     pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
                     ref_r, "Refresh devices", false,
                     st.hover == Some(ClickTarget::RefreshMics),
                     ClickTarget::RefreshMics,
                 );
-                let snd_r = RECT { left: ref_r.right + px(10.0), top: ref_r.top, right: ref_r.right + px(220.0), bottom: ref_r.bottom };
+                let snd_r = RECT { left: ref_r.right + px(10.0), top: ref_r.top, right: ref_r.right + px(216.0), bottom: ref_r.bottom };
                 draw_button(
                     pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
                     snd_r, "Open Windows sound settings", false,
                     st.hover == Some(ClickTarget::OpenSoundSettings),
                     ClickTarget::OpenSoundSettings,
                 );
+
+                let private = st.draft_voice_isolation == VoiceIsolationMode::PrivateWhisper;
+                // Card 2: Voice isolation
+                let w_top = card_top + card_h + px(12.0);
+                let w_h = px(286.0);
+                draw_round_card(
+                    pixels, w, h, content_x, w_top, content_w, w_h, 10.0 * s,
+                    (0x19, 0x19, 0x1F), (0x34, 0x34, 0x3D),
+                );
                 text_ops.push(TextOp::new(
-                    RECT { left: inner_x, top: ref_r.bottom + px(12.0), right: inner_x + inner_w, bottom: ref_r.bottom + px(32.0) },
+                    RECT { left: inner_x, top: w_top + px(16.0), right: inner_x + inner_w, bottom: w_top + px(38.0) },
+                    "Voice isolation",
+                    "Segoe UI", px(16.0), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
+                ));
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: w_top + px(38.0), right: inner_x + inner_w, bottom: w_top + px(72.0) },
+                    if private {
+                        "English only. Whisper without voicing for six seconds in a quiet room. Avoid competing voices. Live captions and spoken send are off."
+                    } else { "Use Office for soft speech or Private Whisper for unvoiced English. Each uses its own recording. Enroll in a quiet room." },
+                    "Segoe UI", px(12.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_WORDBREAK,
+                ));
+
+                let chip_gap = px(10.0);
+                let chip_w = (inner_w - chip_gap * 3) / 4;
+                let chip_y = w_top + px(78.0);
+                for (i, (mode, lbl)) in [
+                    (VoiceIsolationMode::DpdfNet2, "Noise only"),
+                    (VoiceIsolationMode::VoxLock, "Office"),
+                    (VoiceIsolationMode::PrivateWhisper, "Private Whisper"),
+                    (VoiceIsolationMode::Off, "Off (Raw mic)"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let cx = inner_x + (i as i32) * (chip_w + chip_gap);
+                    let r = RECT {
+                        left: cx,
+                        top: chip_y,
+                        right: cx + chip_w,
+                        bottom: chip_y + px(32.0),
+                    };
+                    draw_chip(
+                        pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                        r, lbl, st.draft_voice_isolation == mode,
+                        st.hover == Some(ClickTarget::SelectVoiceIsolation(mode)),
+                        ClickTarget::SelectVoiceIsolation(mode),
+                    );
+                }
+
+                draw_checkbox(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    inner_x, chip_y + px(42.0),
+                    "Boost soft speech in Office and Noise only (Whisper adjusts gain automatically)",
+                    st.draft_soft_voice_boost,
+                    st.hover == Some(ClickTarget::ToggleSoftVoiceBoost),
+                    ClickTarget::ToggleSoftVoiceBoost,
+                );
+                draw_checkbox(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    inner_x, chip_y + px(72.0),
+                    "Bypass Windows mic processing (WASAPI RAW — leave off for laptop array mics)",
+                    st.draft_whisper_raw_mic,
+                    st.hover == Some(ClickTarget::ToggleWhisperRawMic),
+                    ClickTarget::ToggleWhisperRawMic,
+                );
+
+                // The active mode selects an independent enrollment file.
+                let enroll_y = chip_y + px(108.0);
+                let profile_status = match voice_profile_duration_secs(&st.draft_voice_isolation.profile_path()) {
+                    Some(secs) if private => format!("Whisper profile saved ({secs:.1}s). Office enrollment is separate."),
+                    None if private => "Enroll a whisper below. Your Office profile will stay unchanged.".to_string(),
+                    Some(secs) => format!(
+                        "Voice profile saved ({secs:.1}s). Re-enroll if you switch microphones."
+                    ),
+                    None => "To use Office, enroll with six seconds of soft speech.".to_string(),
+                };
+                text_ops.push(TextOp::new(
+                    RECT { left: inner_x, top: enroll_y, right: inner_x + inner_w, bottom: enroll_y + px(20.0) },
+                    &profile_status,
+                    "Segoe UI", px(12.0), FW_MEDIUM.0 as i32,
+                    if voice_profile_duration_secs(&st.draft_voice_isolation.profile_path()).is_some() {
+                        rgb(0x6B, 0xDF, 0xD2)
+                    } else {
+                        rgb(0xFF, 0xB1, 0x8C)
+                    },
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                ));
+
+                let enroll_btn = RECT {
+                    left: inner_x,
+                    top: enroll_y + px(26.0),
+                    right: inner_x + px(176.0),
+                    bottom: enroll_y + px(60.0),
+                };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    enroll_btn, if private { "Enroll whisper (6s)" } else { "Enroll my voice (6s)" }, true,
+                    st.hover == Some(ClickTarget::EnrollVoice),
+                    ClickTarget::EnrollVoice,
+                );
+                let clear_btn = RECT {
+                    left: enroll_btn.right + px(10.0),
+                    top: enroll_btn.top,
+                    right: enroll_btn.right + px(130.0),
+                    bottom: enroll_btn.bottom,
+                };
+                draw_button(
+                    pixels, w, h, &mut text_ops, &mut st.hit_boxes, s,
+                    clear_btn, "Clear profile", false,
+                    st.hover == Some(ClickTarget::ClearVoiceProfile),
+                    ClickTarget::ClearVoiceProfile,
+                );
+
+                text_ops.push(TextOp::new(
+                    RECT { left: clear_btn.right + px(14.0), top: enroll_btn.top, right: inner_x + inner_w, bottom: enroll_btn.bottom },
                     &st.feedback_msg,
-                    "Segoe UI", px(12.5), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_SINGLELINE,
+                    "Segoe UI", px(12.0), FW_NORMAL.0 as i32, rgb(0xA8, 0xA4, 0x9C), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 ));
             }
             NavPage::Model => {
@@ -1731,32 +1915,39 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                     "Segoe UI", px(15.5), FW_SEMIBOLD.0 as i32, rgb(0xF4, 0xF1, 0xEB), DT_LEFT | DT_SINGLELINE,
                 ));
 
-                let asr_third = (inner_w - px(20.0)) / 3;
+                let asr_gap = px(8.0);
+                let asr_q = (inner_w - asr_gap * 3) / 4;
                 let asr_opts = [
                     (
-                        ModelVariant::Int8_71Mb,
-                        "Peel 71 MB (EN INT8)",
-                        "Default · ~0.18s CPU · hotwords",
+                        ModelVariant::ParakeetTdtV3,
+                        "Parakeet v3 (640 MB)",
+                        "Larger English model",
                         inner_x,
                     ),
                     (
+                        ModelVariant::Int8_71Mb,
+                        "Peel 71 MB (EN)",
+                        "Light · ~0.18s · hotwords",
+                        inner_x + (asr_q + asr_gap),
+                    ),
+                    (
                         ModelVariant::Int4_46Mb,
-                        "Peel 46 MB (EN INT4)",
-                        "Smallest · 6.83% WER · hotwords",
-                        inner_x + asr_third + px(10.0),
+                        "Peel 46 MB (EN)",
+                        "Tiny · 6.83% WER · hotwords",
+                        inner_x + (asr_q + asr_gap) * 2,
                     ),
                     (
                         ModelVariant::WhisperBaseMulti,
-                        "Whisper Base (99 langs)",
-                        "161 MB · Hindi, Hinglish & global",
-                        inner_x + (asr_third + px(10.0)) * 2,
+                        "Whisper Base (99)",
+                        "161 MB · Hindi & Hinglish",
+                        inner_x + (asr_q + asr_gap) * 3,
                     ),
                 ];
                 for (variant, title, desc, ox) in asr_opts {
                     let r = RECT {
                         left: ox,
                         top: card_top + px(46.0),
-                        right: ox + asr_third,
+                        right: ox + asr_q,
                         bottom: card_top + px(102.0),
                     };
                     let selected = st.draft_model == variant;
@@ -2396,7 +2587,7 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                 ));
                 text_ops.push(TextOp::new(
                     RECT { left: inner_x, top: card_top + px(48.0), right: inner_x + inner_w, bottom: card_top + px(88.0) },
-                    "Audio is captured in memory only and never saved to disk. Transcripts stay in a local SQLite database on this PC — nothing is sent to the cloud.",
+                    "Dictation audio stays in memory. Enrollment saves a voice sample on this PC. Clear it under Microphone. Transcripts stay local.",
                     "Segoe UI", px(13.0), FW_NORMAL.0 as i32, rgb(0xBE, 0xB9, 0xB0), DT_LEFT | DT_WORDBREAK,
                 ));
 
@@ -2538,11 +2729,18 @@ unsafe fn paint_main_window(st: &mut WindowState, hdc: HDC) {
                     ("Hotwords", format!("{} manual + {} auto-learned", st.settings.hotwords.len(), st.learned_words.len())),
                     ("Scratchpad", format!("{} note(s) · {} voice macro(s)", st.notes.len(), st.settings.voice_macros.len())),
                     ("Smart features", format!(
-                        "Context:{} · Ducking:{} · Captions:{} · Incognito:{}",
+                        "Isolation:{}{} · Context:{} · Ducking:{} · Captions:{}",
+                        st.settings.voice_isolation.short_label(),
+                        if st.settings.voice_isolation.personalized()
+                            && voice_profile_duration_secs(&st.draft_voice_isolation.profile_path()).is_some()
+                        {
+                            " (Profile saved)"
+                        } else {
+                            ""
+                        },
                         if st.settings.auto_context_enabled { "On" } else { "Off" },
                         if st.settings.audio_ducking_enabled { "On" } else { "Off" },
                         if st.settings.live_captions_enabled { "On" } else { "Off" },
-                        if st.settings.auto_incognito_enabled { "On" } else { "Off" },
                     )),
                     ("ASR models", models_dir().to_string_lossy().to_string()),
                     ("Cleanup models", cleanup_models_dir().to_string_lossy().to_string()),

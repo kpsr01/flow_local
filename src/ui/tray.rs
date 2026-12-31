@@ -1,4 +1,4 @@
-use crate::settings::{AppSettings, CleanupModel, ModelVariant};
+use crate::settings::{AppSettings, CleanupModel, ModelVariant, VoiceIsolationMode};
 use crate::ui::{pcwstr, to_wide};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -22,8 +22,13 @@ pub const CMD_CHECK_UPDATES: u32 = 1004;
 pub const CMD_TOGGLE_HANDS_FREE: u32 = 1005;
 pub const CMD_TOGGLE_DUCKING: u32 = 1006;
 pub const CMD_TOGGLE_AUTO_CONTEXT: u32 = 1007;
+pub const CMD_ISOLATION_DPDFNET: u32 = 1015;
+pub const CMD_ISOLATION_VOXLOCK: u32 = 1016;
+pub const CMD_PRIVATE_WHISPER: u32 = 1019;
+pub const CMD_ISOLATION_OFF: u32 = 1017;
 pub const CMD_MODEL_71MB: u32 = 1008;
 pub const CMD_MODEL_46MB: u32 = 1009;
+pub const CMD_MODEL_PARAKEET_V3: u32 = 1018;
 pub const CMD_MODEL_WHISPER_MULTI: u32 = 1010;
 pub const CMD_CLEANUP_S1_MINI: u32 = 1011;
 pub const CMD_CLEANUP_SOTTO: u32 = 1012;
@@ -108,6 +113,27 @@ impl TrayIcon {
             let _ = AppendMenuW(menu, MF_STRING | ctx_flag, CMD_TOGGLE_AUTO_CONTEXT as usize, pcwstr(&ctx_lbl));
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+
+            let id_flag = if settings.voice_isolation == VoiceIsolationMode::DpdfNet2 { MF_CHECKED } else { MF_UNCHECKED };
+            let id_lbl = to_wide("Isolation: DPDFNet-2 (Noise Cancel)");
+            let _ = AppendMenuW(menu, MF_STRING | id_flag, CMD_ISOLATION_DPDFNET as usize, pcwstr(&id_lbl));
+
+            let iv_flag = if settings.voice_isolation == VoiceIsolationMode::VoxLock { MF_CHECKED } else { MF_UNCHECKED };
+            let iv_lbl = to_wide("Isolation: Office (my voice)");
+            let _ = AppendMenuW(menu, MF_STRING | iv_flag, CMD_ISOLATION_VOXLOCK as usize, pcwstr(&iv_lbl));
+
+            let whisper_flag = if settings.voice_isolation == VoiceIsolationMode::PrivateWhisper { MF_CHECKED } else { MF_UNCHECKED };
+            let whisper_label = to_wide("Isolation: Private Whisper (English)");
+            let _ = AppendMenuW(menu, MF_STRING | whisper_flag, CMD_PRIVATE_WHISPER as usize, pcwstr(&whisper_label));
+            let io_flag = if settings.voice_isolation == VoiceIsolationMode::Off { MF_CHECKED } else { MF_UNCHECKED };
+            let io_lbl = to_wide("Isolation: Off (Raw mic)");
+            let _ = AppendMenuW(menu, MF_STRING | io_flag, CMD_ISOLATION_OFF as usize, pcwstr(&io_lbl));
+
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+
+            let mp_flag = if settings.model_variant == ModelVariant::ParakeetTdtV3 { MF_CHECKED } else { MF_UNCHECKED };
+            let mp_lbl = to_wide("ASR: Parakeet TDT v3 (Studio · 640 MB)");
+            let _ = AppendMenuW(menu, MF_STRING | mp_flag, CMD_MODEL_PARAKEET_V3 as usize, pcwstr(&mp_lbl));
 
             let m71_flag = if settings.model_variant == ModelVariant::Int8_71Mb { MF_CHECKED } else { MF_UNCHECKED };
             let m71_lbl = to_wide("ASR: Peel 71 MB (English INT8)");

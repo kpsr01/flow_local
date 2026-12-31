@@ -5,3 +5,5 @@
 *.download
 .DS_Store
 Thumbs.db
+/.venv-palf/
+__pycache__/

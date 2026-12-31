@@ -52,9 +52,12 @@ pub struct OverlaySnapshot {
     pub elapsed_secs: u64,
     pub tick: u32,
     pub live_caption: String,
+    pub mic_warming: bool,
     pub mic_silent: bool,
     pub mic_clipping: bool,
     pub incognito: bool,
+    pub voice_locked: bool,
+    pub private_whisper: bool,
     pub can_reroll: bool,
     pub reroll_tone_label: &'static str,
     pub caught_note: bool,
@@ -222,6 +225,8 @@ impl OverlayWindow {
                 } else if !snap.live_caption.is_empty() {
                     let tail_chars = snap.live_caption.chars().count().min(34) as f32;
                     (224.0 + tail_chars * 5.8).clamp(250.0, 420.0)
+                } else if snap.voice_locked {
+                    236.0
                 } else if snap.incognito {
                     224.0
                 } else {
@@ -491,8 +496,12 @@ unsafe fn paint_overlay(
         let radius = (14.0 * s).min(pill_h as f32 / 2.0);
         let border_col = if snap.incognito && matches!(snap.state, DictationState::Recording(_)) {
             (0x7C, 0x93, 0xFF, 0xC8) // subtle privacy indigo outline while incognito
-        } else if snap.mic_silent && matches!(snap.state, DictationState::Recording(_)) {
-            (0xFF, 0xB3, 0x5C, 0xD8) // amber outline on dead mic warning
+        } else if (snap.mic_silent || snap.mic_warming)
+            && matches!(snap.state, DictationState::Recording(_))
+        {
+            (0xFF, 0xB3, 0x5C, 0xD8) // amber outline while mic wakes up or appears silent
+        } else if snap.voice_locked && matches!(snap.state, DictationState::Recording(_)) {
+            (0x5C, 0xD6, 0xC8, 0xCC) // cool mist-teal outline when Voice Lock / Whisper is live
         } else {
             (0xFF, 0x6B, 0x3D, 0xB3) // signature warm ember
         };
@@ -574,10 +583,18 @@ unsafe fn paint_overlay(
                     let by = mid_y - bh * 0.5;
                     let col = if snap.mic_clipping {
                         (0xFF, 0x4D, 0x4D, 0xFF)
+                    } else if snap.mic_warming {
+                        (0xFF, 0xB3, 0x5C, 0xD8)
                     } else if snap.mic_silent {
                         (0x88, 0x84, 0x7E, 0xD0)
                     } else if snap.incognito {
                         (0x8A, 0xA0, 0xFF, 0xFF)
+                    } else if snap.voice_locked {
+                        if i == 2 {
+                            (0x7A, 0xE6, 0xDA, 0xFF)
+                        } else {
+                            (0x5C, 0xD6, 0xC8, 0xFF)
+                        }
                     } else if i == 2 {
                         (0xFF, 0x85, 0x5F, 0xFF)
                     } else {
@@ -589,7 +606,17 @@ unsafe fn paint_overlay(
                 let text_left = (content_left + total_bars_w + 8.0 * s).round() as i32;
                 let text_right = st.accept_rect.left - (8.0 * s).round() as i32;
 
-                if snap.mic_silent {
+                if snap.mic_warming {
+                    text_draws.push((
+                        RECT { left: text_left, top: pad, right: text_right, bottom: pad + pill_h },
+                        "Mic…".to_string(),
+                        "Segoe UI",
+                        (-11.5 * s).round() as i32,
+                        FW_SEMIBOLD.0 as i32,
+                        rgb_to_colorref(0xFF, 0xB3, 0x5C),
+                        (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0,
+                    ));
+                } else if snap.mic_silent {
                     text_draws.push((
                         RECT { left: text_left, top: pad, right: text_right, bottom: pad + pill_h },
                         "Mic silent?".to_string(),
@@ -647,6 +674,21 @@ unsafe fn paint_overlay(
                             (-10.5 * s).round() as i32,
                             FW_SEMIBOLD.0 as i32,
                             rgb_to_colorref(0x8A, 0xA0, 0xFF),
+                            (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0,
+                        ));
+                    } else if snap.voice_locked && text_right > text_left + timer_w + (6.0 * s) as i32 {
+                        text_draws.push((
+                            RECT {
+                                left: text_left + timer_w + (4.0 * s).round() as i32,
+                                top: pad,
+                                right: text_right,
+                                bottom: pad + pill_h,
+                            },
+                            if snap.private_whisper { "Whisper" } else { "Lock" }.to_string(),
+                            "Segoe UI",
+                            (-10.5 * s).round() as i32,
+                            FW_SEMIBOLD.0 as i32,
+                            rgb_to_colorref(0x6B, 0xDF, 0xD2),
                             (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0,
                         ));
                     }

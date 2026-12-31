@@ -11,6 +11,8 @@ pub enum ModelVariant {
     Int8_71Mb,
     #[serde(rename = "46mb")]
     Int4_46Mb,
+    #[serde(rename = "parakeet-tdt-v3")]
+    ParakeetTdtV3,
     #[serde(rename = "whisper-base-multi")]
     WhisperBaseMulti,
 }
@@ -26,6 +28,7 @@ impl ModelVariant {
         match self {
             Self::Int8_71Mb => "71mb",
             Self::Int4_46Mb => "46mb",
+            Self::ParakeetTdtV3 => "parakeet-tdt-v3",
             Self::WhisperBaseMulti => "whisper-base-multi",
         }
     }
@@ -34,12 +37,17 @@ impl ModelVariant {
         match self {
             Self::Int8_71Mb => "Peel 71 MB (EN)",
             Self::Int4_46Mb => "Peel 46 MB (EN)",
+            Self::ParakeetTdtV3 => "Parakeet TDT v3 (640 MB)",
             Self::WhisperBaseMulti => "Whisper Base (99 langs)",
         }
     }
 
-    pub fn is_multilingual(self) -> bool {
-        matches!(self, Self::WhisperBaseMulti)
+    pub fn is_peel(self) -> bool {
+        matches!(self, Self::Int8_71Mb | Self::Int4_46Mb)
+    }
+
+    pub fn supports_live_captions(self) -> bool {
+        self.is_peel()
     }
 }
 
@@ -150,6 +158,67 @@ impl CleanupContext {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VoiceIsolationMode {
+    #[default]
+    DpdfNet2,
+    VoxLock,
+    PrivateWhisper,
+    Off,
+}
+
+impl VoiceIsolationMode {
+    pub fn personalized(self) -> bool {
+        matches!(self, Self::VoxLock | Self::PrivateWhisper)
+    }
+
+    pub fn profile_path(self) -> PathBuf {
+        if self == Self::PrivateWhisper {
+            app_data_dir().join("whisper_profile.wav")
+        } else {
+            voice_profile_path()
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DpdfNet2 => "DPDFNet-2 (Noise Cancel · 10 MB)",
+            Self::PrivateWhisper => "Private Whisper",
+            Self::VoxLock => "Office (VoxLock + WeSpeaker)",
+            Self::Off => "Off (Raw mic)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::DpdfNet2 => "DPDFNet-2",
+            Self::PrivateWhisper => "Private Whisper",
+            Self::VoxLock => "Office",
+            Self::Off => "Off",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WhisperMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl WhisperMode {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::On => "Always On",
+            Self::Off => "Off",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VoiceMacro {
     pub trigger: String,
@@ -175,7 +244,11 @@ pub struct AppSettings {
     pub overlay_left: Option<i32>,
     pub overlay_top: Option<i32>,
 
-    // v3.0 Smart Features
+    // Context and audio options
+    pub voice_isolation: VoiceIsolationMode,
+    pub soft_voice_boost: bool,
+    pub whisper_mode: WhisperMode,
+    pub whisper_raw_mic: bool,
     pub auto_context_enabled: bool,
     pub workspace_hotwords_enabled: bool,
     pub clipboard_context_enabled: bool,
@@ -211,6 +284,10 @@ impl Default for AppSettings {
             overlay_left: None,
             overlay_top: None,
 
+            voice_isolation: VoiceIsolationMode::DpdfNet2,
+            soft_voice_boost: true,
+            whisper_mode: WhisperMode::Auto,
+            whisper_raw_mic: false,
             auto_context_enabled: true,
             workspace_hotwords_enabled: true,
             clipboard_context_enabled: true,
@@ -348,6 +425,20 @@ pub fn cleanup_models_dir() -> PathBuf {
         }
     }
     app_data_dir().join("Models").join("cleanup")
+}
+
+pub fn denoiser_models_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("FLOWLOCAL_DENOISER_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    app_data_dir().join("Models").join("denoiser")
+}
+
+pub fn voice_profile_path() -> PathBuf {
+    app_data_dir().join("voice_profile.wav")
 }
 
 pub fn llama_runtime_dir() -> PathBuf {

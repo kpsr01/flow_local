@@ -10,6 +10,8 @@ use windows::Win32::Storage::FileSystem::GetShortPathNameW;
 
 pub const SAMPLE_RATE: i32 = 16_000;
 const PEEL_HF_BASE_URL: &str = "https://huggingface.co/BananaPeelLabs/peel-listen-1/resolve/main";
+const PARAKEET_V3_HF_URL: &str =
+    "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main";
 const WHISPER_BASE_HF_URL: &str =
     "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main";
 const MIN_SILENCE_RMS: f32 = 0.0015;
@@ -76,35 +78,38 @@ impl PeelEngine {
                             .to_string()
                     })?
             }
-            ModelVariant::WhisperBaseMulti => {
-                let encoder = format!("{root_str}/{dir}/base-encoder.int8.onnx");
-                let decoder = format!("{root_str}/{dir}/base-decoder.int8.onnx");
-                let tokens = format!("{root_str}/{dir}/base-tokens.txt");
+            ModelVariant::ParakeetTdtV3 => {
+                let encoder = format!("{root_str}/{dir}/encoder.int8.onnx");
+                let decoder = format!("{root_str}/{dir}/decoder.int8.onnx");
+                let joiner = format!("{root_str}/{dir}/joiner.int8.onnx");
+                let tokens = format!("{root_str}/{dir}/tokens.txt");
 
                 let mut config = OfflineRecognizerConfig::default();
-                config.feat_config.sample_rate = SAMPLE_RATE;
-                config.feat_config.feature_dim = 80;
                 config.model_config = OfflineModelConfig {
-                    whisper: OfflineWhisperModelConfig {
+                    transducer: OfflineTransducerModelConfig {
                         encoder: Some(encoder),
                         decoder: Some(decoder),
-                        language: Some(String::new()), // auto-detect across 99 languages / Hinglish
-                        task: Some("transcribe".into()),
-                        tail_paddings: -1,
-                        enable_token_timestamps: false,
-                        enable_segment_timestamps: false,
+                        joiner: Some(joiner),
                     },
                     tokens: Some(tokens),
                     num_threads: threads,
                     provider: Some("cpu".into()),
+                    model_type: Some("nemo_transducer".into()),
                     ..Default::default()
                 };
                 config.decoding_method = Some("greedy_search".into());
 
                 OfflineRecognizer::create(&config).ok_or_else(|| {
-                    "Failed to initialize sherpa-onnx OfflineRecognizer for Whisper Base Multilingual"
+                    "Failed to initialize sherpa-onnx OfflineRecognizer for Parakeet TDT 0.6B v3"
                         .to_string()
                 })?
+            }
+            ModelVariant::WhisperBaseMulti => {
+                let encoder = format!("{root_str}/{dir}/base-encoder.int8.onnx");
+                let decoder = format!("{root_str}/{dir}/base-decoder.int8.onnx");
+                let tokens = format!("{root_str}/{dir}/base-tokens.txt");
+
+                Self::whisper_recognizer(encoder, decoder, tokens, "", threads)?
             }
         };
 
@@ -112,6 +117,33 @@ impl PeelEngine {
             recognizer,
             variant,
             threads,
+        })
+    }
+
+    fn whisper_recognizer(encoder: String, decoder: String, tokens: String, language: &str, threads: i32) -> Result<OfflineRecognizer, String> {
+        let mut config = OfflineRecognizerConfig::default();
+        config.feat_config.sample_rate = SAMPLE_RATE;
+        config.feat_config.feature_dim = 80;
+        config.model_config = OfflineModelConfig {
+            whisper: OfflineWhisperModelConfig {
+                encoder: Some(encoder),
+                decoder: Some(decoder),
+                language: Some(language.to_owned()),
+                task: Some("transcribe".into()),
+                tail_paddings: -1,
+                enable_token_timestamps: false,
+                enable_segment_timestamps: false,
+            },
+            tokens: Some(tokens),
+            num_threads: threads,
+            provider: Some("cpu".into()),
+            ..Default::default()
+        };
+        config.decoding_method = Some("greedy_search".into());
+
+        OfflineRecognizer::create(&config).ok_or_else(|| {
+            "Failed to initialize sherpa-onnx OfflineRecognizer for Whisper"
+                .to_string()
         })
     }
 
@@ -123,16 +155,27 @@ impl PeelEngine {
         self.threads
     }
 
-    /// Transcribe 16 kHz mono f32 audio into text.
+    /// Transcribe 16 kHz mono f32 audio into text using default silence threshold.
     pub fn transcribe(&self, samples: &[f32], hotwords: &[String]) -> String {
-        if samples.is_empty() || rms(samples) < MIN_SILENCE_RMS {
+        self.transcribe_with_min_rms(samples, hotwords, MIN_SILENCE_RMS)
+    }
+
+    /// Transcribe 16 kHz mono f32 audio into text with a configurable silence RMS floor
+    /// (lowered when Whisper Mode / SNR gating has already validated speech presence).
+    pub fn transcribe_with_min_rms(
+        &self,
+        samples: &[f32],
+        hotwords: &[String],
+        min_rms: f32,
+    ) -> String {
+        if samples.is_empty() || rms(samples) < min_rms {
             return String::new();
         }
 
-        let formatted_hotwords = if self.variant.is_multilingual() {
-            String::new()
-        } else {
+        let formatted_hotwords = if self.variant.is_peel() {
             format_hotwords(hotwords)
+        } else {
+            String::new()
         };
         let mut parts_text = Vec::new();
         for piece in split_pieces(samples, SAMPLE_RATE as usize) {
@@ -151,10 +194,12 @@ impl PeelEngine {
             stream.accept_waveform(SAMPLE_RATE, &padded);
             self.recognizer.decode(&stream);
             if let Some(result) = stream.get_result() {
-                let decoded = if self.variant.is_multilingual() {
-                    result.text.trim().to_string()
-                } else {
+                let decoded = if self.variant.is_peel() {
                     decode_peel_tokens(&result.text)
+                } else if self.variant == ModelVariant::WhisperBaseMulti {
+                    filter_whisper_hallucination(result.text.trim())
+                } else {
+                    result.text.trim().to_string()
                 };
                 if !decoded.is_empty() {
                     parts_text.push(decoded);
@@ -201,6 +246,28 @@ where
                 "low-memory.cfg".to_string(),
                 format!("{PEEL_HF_BASE_URL}/low-memory.cfg"),
                 10u64,
+            ),
+        ],
+        ModelVariant::ParakeetTdtV3 => vec![
+            (
+                format!("{dir}/encoder.int8.onnx"),
+                format!("{PARAKEET_V3_HF_URL}/encoder.int8.onnx"),
+                400_000_000u64,
+            ),
+            (
+                format!("{dir}/decoder.int8.onnx"),
+                format!("{PARAKEET_V3_HF_URL}/decoder.int8.onnx"),
+                5_000_000u64,
+            ),
+            (
+                format!("{dir}/joiner.int8.onnx"),
+                format!("{PARAKEET_V3_HF_URL}/joiner.int8.onnx"),
+                2_000_000u64,
+            ),
+            (
+                format!("{dir}/tokens.txt"),
+                format!("{PARAKEET_V3_HF_URL}/tokens.txt"),
+                10_000u64,
             ),
         ],
         ModelVariant::WhisperBaseMulti => vec![
@@ -298,7 +365,7 @@ where
     })
 }
 
-fn windows_ascii_path(path: &Path) -> Result<String, String> {
+pub(crate) fn windows_ascii_path(path: &Path) -> Result<String, String> {
     let raw = path.to_string_lossy().to_string();
     if raw.is_ascii() {
         return Ok(raw.replace('\\', "/"));
@@ -489,4 +556,31 @@ mod tests {
         assert!((18 * rate..=19 * rate).contains(&pieces[0].len()));
         assert_eq!(pieces[0].len() + pieces[1].len(), audio.len());
     }
+
+    #[test]
+    fn filters_whisper_bracket_hallucinations() {
+        assert_eq!(filter_whisper_hallucination("[Countdown]"), "");
+        assert_eq!(filter_whisper_hallucination("[Sidebar sounds]"), "");
+        assert_eq!(filter_whisper_hallucination("(sighs)"), "");
+        assert_eq!(filter_whisper_hallucination("[BREATHES INDISTINCT"), "");
+        assert_eq!(
+            filter_whisper_hallucination("Hello, one two three."),
+            "Hello, one two three."
+        );
+    }
+}
+
+/// Drop standalone Whisper non-speech caption hallucinations (e.g. `[Countdown]`, `[Sidebar sounds]`).
+fn filter_whisper_hallucination(text: &str) -> String {
+    let t = text.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let bracketed = (t.starts_with('[') && (t.ends_with(']') || !t.contains(']')))
+        || (t.starts_with('(') && t.ends_with(')'))
+        || (t.starts_with('*') && t.ends_with('*'));
+    if bracketed {
+        return String::new();
+    }
+    t.to_string()
 }

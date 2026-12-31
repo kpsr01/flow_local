@@ -3,6 +3,7 @@
 mod audio;
 mod cleanup;
 mod context;
+mod denoiser;
 mod ducking;
 mod history;
 mod hotkey;
@@ -12,13 +13,16 @@ mod macros;
 mod model;
 mod settings;
 mod state;
+mod speaker;
 mod target;
 mod ui;
 mod update;
+mod whisper_dsp;
 
-use crate::audio::AudioRecorder;
+use crate::audio::{AudioRecorder, StreamingResampler, TARGET_SAMPLE_RATE};
 use crate::cleanup::{CleanupEngine, CleanupOptions};
 use crate::context::{ContextSnapshot, format_for_target_field};
+use crate::denoiser::VoiceDenoiser;
 use crate::ducking::AudioDucker;
 use crate::history::{HistoryStats, HistoryStore, LearnedWord, ScratchpadNote};
 use crate::hotkey::{GlobalHotkey, HotkeyEvent};
@@ -28,8 +32,9 @@ use crate::macros::{MacroMatch, apply_scratch_that, detect_spoken_send_it, try_e
 use crate::model::PeelEngine;
 use crate::settings::{
     AppSettings, CleanupContext, CleanupModel, CleanupStructure, CleanupStyling, ModelVariant,
-    VoiceMacro, app_data_dir, cleanup_models_dir, llama_runtime_dir, load_settings, models_dir,
-    save_settings, settings_path,
+    VoiceIsolationMode, VoiceMacro, WhisperMode, app_data_dir, cleanup_models_dir,
+    denoiser_models_dir, llama_runtime_dir, load_settings, models_dir, save_settings,
+    settings_path, voice_profile_path,
 };
 use crate::state::{DictationState, RecordingMode, RecordingStateMachine, ShortcutAction};
 use crate::target::ActiveTarget;
@@ -37,9 +42,10 @@ use crate::ui::overlay::{OverlayAction, OverlaySnapshot, OverlayWindow};
 use crate::ui::settings_window::{SettingsUiEvent, SettingsWindow};
 use crate::ui::tray::{
     CMD_CHECK_UPDATES, CMD_CLEANUP_OFF, CMD_CLEANUP_S1_MINI, CMD_CLEANUP_SOTTO, CMD_COPY_LAST,
-    CMD_MODEL_46MB, CMD_MODEL_71MB, CMD_MODEL_WHISPER_MULTI, CMD_OPEN_NOTES, CMD_OPEN_SETTINGS,
-    CMD_QUIT, CMD_TOGGLE_AUTO_CONTEXT, CMD_TOGGLE_DUCKING, CMD_TOGGLE_HANDS_FREE, TrayIcon,
-    WM_TRAY_ICON,
+    CMD_ISOLATION_DPDFNET, CMD_ISOLATION_OFF, CMD_ISOLATION_VOXLOCK, CMD_MODEL_46MB,
+    CMD_MODEL_71MB, CMD_MODEL_PARAKEET_V3, CMD_MODEL_WHISPER_MULTI, CMD_OPEN_NOTES,
+    CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_AUTO_CONTEXT, CMD_TOGGLE_DUCKING,
+    CMD_TOGGLE_HANDS_FREE, TrayIcon, WM_TRAY_ICON,
 };
 use crate::ui::{pcwstr, to_wide};
 use crate::update::{CURRENT_VERSION, RELEASES_PAGE_URL, UpdateCheckOutcome, check_for_updates};
@@ -94,21 +100,37 @@ enum WorkerCmd {
     LoadEngines {
         variant: ModelVariant,
         cleanup_model: CleanupModel,
+        voice_isolation: VoiceIsolationMode,
         threads: i32,
         idle_unload_secs: u64,
+        force_reload_denoiser: bool,
     },
     WarmupCleanup,
+    BeginStream {
+        seq: u64,
+        source_rate: u32,
+    },
+    StreamAudioChunk {
+        seq: u64,
+        raw_samples: Vec<f32>,
+        source_rate: u32,
+    },
     PreviewTranscribe {
         seq: u64,
-        samples: Vec<f32>,
         hotwords: Vec<String>,
+        soft_voice_boost: bool,
     },
     Transcribe {
-        samples: Vec<f32>,
+        seq: u64,
+        required_mode: VoiceIsolationMode,
+        released_at: Instant,
+        tail_raw: Vec<f32>,
+        source_rate: u32,
         audio_ms: u64,
         hotwords: Vec<String>,
         ctx: ContextSnapshot,
         target: Option<ActiveTarget>,
+        soft_voice_boost: bool,
         macros_enabled: bool,
         voice_macros: Vec<VoiceMacro>,
         spoken_scratch_that: bool,
@@ -131,7 +153,7 @@ enum AppEvent {
     Hotkey(HotkeyEvent),
     Overlay(OverlayAction),
     ModelStatus(String),
-    ModelReady(ModelVariant, CleanupModel, bool),
+    ModelReady(ModelVariant, CleanupModel, bool, VoiceIsolationMode),
     CleanupWarmState(bool),
     ModelError(String),
     PreviewCaption {
@@ -147,11 +169,13 @@ enum AppEvent {
         inserted: bool,
         caught_note: bool,
         incognito: bool,
+        isolation_badge: Option<&'static str>,
         method: &'static str,
         error: Option<String>,
         target: Option<ActiveTarget>,
         used_opts: CleanupOptions,
     },
+    VoiceEnrolled(VoiceIsolationMode, Result<f32, String>),
     UndoComplete {
         ok: bool,
     },
@@ -185,6 +209,8 @@ struct AppController {
     recording_started_at: Option<Instant>,
     recording_seq: Arc<AtomicU64>,
     is_recording: Arc<AtomicBool>,
+    enrolling_voice: bool,
+    stream_raw_cursor: usize,
     live_caption: String,
     preview_in_flight: bool,
     last_preview_at: Option<Instant>,
@@ -195,6 +221,7 @@ struct AppController {
     event_rx: Receiver<AppEvent>,
     event_tx: Sender<AppEvent>,
     model_ready: bool,
+    profile_ready: bool,
     cleanup_warm: bool,
     status_line: String,
     update_status: String,
@@ -209,21 +236,40 @@ thread_local! {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if let Some(pos) = args.iter().position(|a| a == "--bench" || a == "--bench-cleanup") {
+    if args.iter().any(|a| a == "--list-inputs") {
         unsafe {
             let _ = windows::Win32::System::Console::AttachConsole(
                 windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
             );
         }
-        let is_cleanup_only = args[pos] == "--bench-cleanup";
+        println!("{}", serde_json::json!(audio::list_input_devices()));
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| {
+        a == "--bench"
+            || a == "--bench-cleanup"
+            || a == "--bench-whisper"
+            || a == "--bench-private"
+            || a == "--bench-office"
+            || a == "--bench-isolate"
+            || a == "--record-sample"
+    }) {
+        unsafe {
+            let _ = windows::Win32::System::Console::AttachConsole(
+                windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+        let cmd = args[pos].as_str();
         let Some(input_arg) = args.get(pos + 1) else {
             eprintln!(
-                "Usage:\n  flowlocal --bench <path.wav> [--46mb|--71mb|--whisper] [--cleanup s1-mini|sotto|off] [--styling ...] [--structure ...] [--context ...] [--words \"a,b\"]\n  flowlocal --bench-cleanup <text> [--cleanup s1-mini|sotto] [--styling ...] [--structure ...] [--context ...]"
+                "Usage:\n  flowlocal --list-inputs\n  flowlocal --bench-private <folder> [--voice-sample <whisper.wav>]\n  flowlocal --bench-office <folder> [--voice-sample <ref.wav>]\n  flowlocal --bench <path.wav> [--46mb|--71mb|--whisper] [--cleanup s1-mini|sotto|off] [--words \"a,b\"]\n  flowlocal --bench-cleanup <text> [--cleanup s1-mini|sotto]\n  flowlocal --bench-isolate <path.wav> [--isolate dpdfnet2|voxlock|off] [--voice-sample <ref.wav>] [--71mb|--46mb|--whisper] [--cleanup s1-mini|sotto|off] [--save-isolated <out.wav>]\n  flowlocal --bench-whisper <path.wav> [--mode auto|on|off]\n  flowlocal --record-sample <out.wav> [--secs 5] [--raw|--no-raw]"
             );
             std::process::exit(2);
         };
         let variant = if args.iter().any(|a| a == "--46mb") {
             ModelVariant::Int4_46Mb
+        } else if args.iter().any(|a| a == "--parakeet") {
+            ModelVariant::ParakeetTdtV3
         } else if args.iter().any(|a| a == "--whisper") {
             ModelVariant::WhisperBaseMulti
         } else {
@@ -243,10 +289,74 @@ fn main() {
             })
             .unwrap_or_default();
 
-        let res = if is_cleanup_only {
-            run_bench_cleanup(input_arg, cleanup_model, cleanup_opts)
-        } else {
-            run_bench(PathBuf::from(input_arg), variant, cleanup_model, cleanup_opts, words)
+        let res = match cmd {
+            "--bench-cleanup" => run_bench_cleanup(input_arg, cleanup_model, cleanup_opts),
+            "--bench-private" => {
+                let mode = VoiceIsolationMode::PrivateWhisper;
+                let profile = arg_value(&args, "--voice-sample").map(PathBuf::from).unwrap_or_else(|| mode.profile_path());
+                run_voice_suite(PathBuf::from(input_arg), profile, variant, mode)
+            }
+            "--bench-office" => {
+                let profile = arg_value(&args, "--voice-sample").map(PathBuf::from).unwrap_or_else(voice_profile_path);
+                run_voice_suite(PathBuf::from(input_arg), profile, variant, VoiceIsolationMode::VoxLock)
+            }
+            "--bench-isolate" => {
+                let iso_mode = match arg_value(&args, "--isolate")
+                    .unwrap_or("dpdfnet2")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "voxlock" => VoiceIsolationMode::VoxLock,
+                    "off" | "none" => VoiceIsolationMode::Off,
+                    _ => VoiceIsolationMode::DpdfNet2,
+                };
+                let voice_sample = arg_value(&args, "--voice-sample")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(voice_profile_path);
+                let save_isolated = arg_value(&args, "--save-isolated").map(PathBuf::from);
+                let boost = !args.iter().any(|a| a == "--no-boost");
+                run_bench_isolate(
+                    PathBuf::from(input_arg),
+                    iso_mode,
+                    voice_sample,
+                    boost,
+                    variant,
+                    cleanup_model,
+                    cleanup_opts,
+                    words,
+                    save_isolated,
+                )
+            }
+            "--bench-whisper" => {
+                let wmode = match arg_value(&args, "--mode")
+                    .unwrap_or("auto")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "on" | "always" => WhisperMode::On,
+                    "off" => WhisperMode::Off,
+                    _ => WhisperMode::Auto,
+                };
+                let save_enhanced = arg_value(&args, "--save-enhanced").map(PathBuf::from);
+                run_bench_whisper(
+                    PathBuf::from(input_arg),
+                    wmode,
+                    variant,
+                    cleanup_model,
+                    cleanup_opts,
+                    words,
+                    save_enhanced,
+                )
+            }
+            "--record-sample" => {
+                let secs = arg_value(&args, "--secs")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(5)
+                    .clamp(1, 30);
+                let prefer_raw = args.iter().any(|a| a == "--raw");
+                run_record_sample(PathBuf::from(input_arg), secs, prefer_raw)
+            }
+            _ => run_bench(PathBuf::from(input_arg), variant, cleanup_model, cleanup_opts, words),
         };
         if let Err(err) = res {
             eprintln!("Benchmark failed: {err}");
@@ -418,6 +528,261 @@ fn run_bench(
     Ok(())
 }
 
+fn run_record_sample(out_path: PathBuf, secs: u64, prefer_raw: bool) -> Result<(), String> {
+    let settings = load_settings(&settings_path());
+    println!("Recording {secs}s sample (prefer_raw={prefer_raw})… speak or whisper now.");
+    let rec = AudioRecorder::start_with_options(settings.microphone.as_deref(), prefer_raw, true)?;
+    let used_raw = rec.using_raw_mic();
+    thread::sleep(Duration::from_secs(secs));
+    let (samples, duration_ms) = rec.stop();
+    let an = whisper_dsp::analyze_audio(&samples);
+    audio::write_wav_mono_16k(&out_path, &samples)?;
+    println!("saved     : {}", out_path.display());
+    println!("duration  : {duration_ms} ms");
+    println!("wasapi_raw: {used_raw}");
+    println!(
+        "acoustics : overall_rms={:.5} active_rms={:.5} noise_rms={:.5} snr={:.1}dB tilt={:.2} voicing={:.2}",
+        an.overall_rms, an.active_rms, an.noise_floor_rms, an.snr_db, an.high_low_ratio, an.voicing_ratio
+    );
+    println!("detected  : has_speech={} is_whisper={}", an.has_speech, an.is_whisper);
+    Ok(())
+}
+
+fn run_bench_whisper(
+    wav_path: PathBuf,
+    mode: WhisperMode,
+    variant: ModelVariant,
+    cleanup_model: CleanupModel,
+    cleanup_opts: CleanupOptions,
+    words: Vec<String>,
+    save_enhanced: Option<PathBuf>,
+) -> Result<(), String> {
+    let threads = AppSettings::default().threads;
+    let engine = PeelEngine::load_or_download(&models_dir(), variant, threads, |status| {
+        println!("[asr] {status}");
+    })?;
+    let cleanup = CleanupEngine::start_or_download(
+        &llama_runtime_dir(),
+        &cleanup_models_dir(),
+        cleanup_model,
+        threads,
+        |status| println!("[cleanup] {status}"),
+    )?;
+
+    let samples = audio::read_wav_mono_16k(&wav_path)?;
+    let audio_secs = samples.len() as f64 / model::SAMPLE_RATE as f64;
+
+    let t_base = Instant::now();
+    let base_raw = engine.transcribe(&samples, &words);
+    let base_asr_ms = t_base.elapsed().as_secs_f64() * 1000.0;
+
+    let t_dsp = Instant::now();
+    let proc = whisper_dsp::process_for_asr(&samples, mode);
+    let dsp_ms = t_dsp.elapsed().as_secs_f64() * 1000.0;
+
+    if let Some(out) = save_enhanced.as_ref() {
+        audio::write_wav_mono_16k(out, &proc.samples)?;
+    }
+
+    let t_enh = Instant::now();
+    let enh_raw = if proc.analysis.has_speech {
+        engine.transcribe_with_min_rms(
+            &proc.samples,
+            &words,
+            if proc.applied_whisper_dsp { 0.0002 } else { 0.0015 },
+        )
+    } else {
+        String::new()
+    };
+    let enh_asr_ms = t_enh.elapsed().as_secs_f64() * 1000.0;
+
+    let (enh_final, cleanup_ms) = if let Some(cl) = cleanup.as_ref()
+        && !enh_raw.is_empty()
+    {
+        let t_cl = Instant::now();
+        let cleaned = cl.clean(&enh_raw, cleanup_opts)?;
+        (cleaned, t_cl.elapsed().as_secs_f64() * 1000.0)
+    } else {
+        (enh_raw.clone(), 0.0)
+    };
+
+    let an = proc.analysis;
+    println!("file        : {} ({audio_secs:.2}s)", wav_path.display());
+    println!("asr         : {} | cleanup: {} | mode: {}", variant.label(), cleanup_model.short_label(), mode.short_label());
+    println!(
+        "acoustics   : overall_rms={:.5} active_rms={:.5} noise_rms={:.5} snr={:.1}dB tilt={:.2} voicing={:.2}",
+        an.overall_rms, an.active_rms, an.noise_floor_rms, an.snr_db, an.high_low_ratio, an.voicing_ratio
+    );
+    println!(
+        "classifier  : has_speech={} is_whisper={} dsp_applied={} ({dsp_ms:.2} ms)",
+        an.has_speech, an.is_whisper, proc.applied_whisper_dsp
+    );
+    println!("baseline    : ({base_asr_ms:.1} ms) {base_raw}");
+    println!("whisper_raw : ({enh_asr_ms:.1} ms) {enh_raw}");
+    println!("whisper_out : ({cleanup_ms:.1} ms cleanup) {enh_final}");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bench_isolate(
+    wav_path: PathBuf,
+    iso_mode: VoiceIsolationMode,
+    voice_sample: PathBuf,
+    boost: bool,
+    variant: ModelVariant,
+    cleanup_model: CleanupModel,
+    cleanup_opts: CleanupOptions,
+    words: Vec<String>,
+    save_isolated: Option<PathBuf>,
+) -> Result<(), String> {
+    let threads = AppSettings::default().threads;
+    let engine = PeelEngine::load_or_download(&models_dir(), variant, threads, |status| {
+        println!("[asr] {status}");
+    })?;
+    let t_d0 = Instant::now();
+    let mut denoiser = VoiceDenoiser::load_or_download(
+        &denoiser_models_dir(),
+        &voice_sample,
+        iso_mode,
+        threads,
+        |status| println!("[isolate] {status}"),
+    )?;
+    let iso_load_ms = t_d0.elapsed().as_millis();
+
+    let cleanup = CleanupEngine::start_or_download(
+        &llama_runtime_dir(),
+        &cleanup_models_dir(),
+        cleanup_model,
+        threads,
+        |status| println!("[cleanup] {status}"),
+    )?;
+
+    let samples = audio::read_wav_mono_16k(&wav_path)?;
+    let audio_secs = samples.len() as f64 / model::SAMPLE_RATE as f64;
+    let in_an = whisper_dsp::analyze_audio(&samples);
+
+    let t_base = Instant::now();
+    let base_raw = engine.transcribe(&samples, &words);
+    let base_asr_ms = t_base.elapsed().as_secs_f64() * 1000.0;
+
+    // Simulate real-time streaming while speaking: feed all chunks except the final 80 ms tail,
+    // then time ONLY the post-release flush + ASR!
+    let t_iso_total = Instant::now();
+    let mut flush_ms = 0.0f64;
+    let (iso_samples, has_speech) = if let Some(d) = denoiser.as_mut() {
+        d.begin_stream();
+        let tail_len = 1280usize.min(samples.len());
+        let body = &samples[..samples.len() - tail_len];
+        let tail = &samples[samples.len() - tail_len..];
+        for ch in body.chunks(1280) {
+            d.push_stream(ch);
+        }
+        let t_flush = Instant::now();
+        let res = d.finish_stream(tail, boost);
+        println!("speaker_score: {:?}", d.last_score);
+        flush_ms = t_flush.elapsed().as_secs_f64() * 1000.0;
+        res
+    } else {
+        (samples.clone(), true)
+    };
+    let iso_ms = t_iso_total.elapsed().as_secs_f64() * 1000.0;
+
+    if let Some(out) = save_isolated.as_ref() {
+        audio::write_wav_mono_16k(out, &iso_samples)?;
+    }
+
+    let out_an = if iso_samples.is_empty() {
+        whisper_dsp::WhisperAnalysis::default()
+    } else {
+        whisper_dsp::analyze_audio(&iso_samples)
+    };
+
+    let t_asr = Instant::now();
+    let iso_raw = if denoiser.is_none() {
+        base_raw.clone()
+    } else if has_speech {
+        engine.transcribe_with_min_rms(&iso_samples, &words, 0.0005)
+    } else {
+        String::new()
+    };
+    let iso_asr_ms = t_asr.elapsed().as_secs_f64() * 1000.0;
+
+    let (iso_final, cleanup_ms) = if let Some(cl) = cleanup.as_ref()
+        && !iso_raw.is_empty()
+    {
+        let t_cl = Instant::now();
+        let cleaned = cl.clean(&iso_raw, cleanup_opts)?;
+        (cleaned, t_cl.elapsed().as_secs_f64() * 1000.0)
+    } else {
+        (iso_raw.clone(), 0.0)
+    };
+
+    println!("file        : {} ({audio_secs:.2}s)", wav_path.display());
+    println!(
+        "isolation   : {} (load={iso_load_ms}ms, enrolled={}, boost={boost})",
+        iso_mode.label(),
+        denoiser.as_ref().is_some_and(|d| d.is_enrolled())
+    );
+    println!(
+        "input_rms   : overall={:.5} active={:.5} noise={:.5} snr={:.1}dB",
+        in_an.overall_rms, in_an.active_rms, in_an.noise_floor_rms, in_an.snr_db
+    );
+    println!(
+        "isolated_rms: overall={:.5} active={:.5} noise={:.5} snr={:.1}dB has_speech={has_speech}",
+        out_an.overall_rms, out_an.active_rms, out_an.noise_floor_rms, out_an.snr_db
+    );
+    println!(
+        "iso_ms      : {iso_ms:.1} ms total ({:.1}x RT) | post-release flush: {flush_ms:.1} ms",
+        audio_secs / (iso_ms.max(0.1) / 1000.0)
+    );
+    println!("baseline    : ({base_asr_ms:.1} ms) {base_raw}");
+    println!("isolated_raw: ({iso_asr_ms:.1} ms) {iso_raw}");
+    println!("isolated_out: ({cleanup_ms:.1} ms cleanup) {iso_final}");
+    Ok(())
+}
+
+/// Reuse both engines across a folder of labeled WAVs. Never paste or update history.
+fn run_voice_suite(dir: PathBuf, profile: PathBuf, variant: ModelVariant, mode: VoiceIsolationMode) -> Result<(), String> {
+    let threads = AppSettings::default().threads;
+    let mut files: Vec<_> = std::fs::read_dir(dir).map_err(|e| e.to_string())?
+        .filter_map(Result::ok).map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")))
+        .collect();
+    files.sort();
+    if files.is_empty() { return Err("Expected a directory of WAV files".into()); }
+    let mut processor = VoiceDenoiser::load_or_download(&denoiser_models_dir(), &profile,
+        mode, threads, |_| {})?.ok_or("Voice processing unavailable")?;
+    let engine = PeelEngine::load_or_download(&models_dir(), variant, threads, |_| {})?;
+    for file in files {
+        let audio = audio::read_wav_mono_16k(&file)?;
+        let (snr, voicing, active_voicing) = if mode == VoiceIsolationMode::PrivateWhisper {
+            match whisper_dsp::prepare_private_whisper_verify(&audio) {
+                Some(p) => (p.unvoiced_snr_db, 1.0 - p.unvoiced_fraction, 1.0 - p.unvoiced_fraction),
+                None => (0.0, 1.0, 1.0),
+            }
+        } else {
+            let a = whisper_dsp::analyze_audio(&audio);
+            (a.snr_db, a.voicing_ratio, a.active_voicing)
+        };
+        processor.begin_stream();
+        let start = Instant::now();
+        for chunk in audio.chunks(1280) { processor.push_stream(chunk); }
+        let body_ms = start.elapsed().as_millis();
+        let (isolated, accepted) = processor.finish_stream(&[], true);
+        let isolation_ms = start.elapsed().as_millis();
+        let text = if accepted { engine.transcribe_with_min_rms(&isolated, &[], 0.0005) }
+            else { String::new() };
+        println!("{}", serde_json::json!({
+            "file": file.file_name().unwrap_or_default().to_string_lossy(),
+            "audio_ms": audio.len()/16, "body_ms": body_ms, "isolation_ms": isolation_ms,
+            "total_ms": start.elapsed().as_millis(), "score": processor.last_score,
+            "active_voicing": active_voicing, "rejection": processor.whisper_rejection,
+            "voicing": voicing, "snr": snr, "accepted": accepted, "text": text
+        }));
+    }
+    Ok(())
+}
+
 fn run_app(show_main_on_start: bool) {
     install_crash_logger();
     unsafe {
@@ -504,8 +869,10 @@ fn run_app(show_main_on_start: bool) {
     let _ = worker_tx.send(WorkerCmd::LoadEngines {
         variant: settings.model_variant,
         cleanup_model: settings.cleanup_model,
+        voice_isolation: settings.voice_isolation,
         threads: settings.threads,
         idle_unload_secs: settings.cleanup_idle_unload_secs,
+        force_reload_denoiser: false,
     });
 
     let controller = Rc::new(RefCell::new(AppController {
@@ -525,6 +892,8 @@ fn run_app(show_main_on_start: bool) {
         recording_started_at: None,
         recording_seq,
         is_recording,
+        enrolling_voice: false,
+        stream_raw_cursor: 0,
         live_caption: String::new(),
         preview_in_flight: false,
         last_preview_at: None,
@@ -535,6 +904,7 @@ fn run_app(show_main_on_start: bool) {
         event_rx,
         event_tx,
         model_ready: false,
+        profile_ready: false,
         cleanup_warm: false,
         status_line: initial_status,
         update_status: format!("Installed version v{CURRENT_VERSION}. Ready to check for updates."),
@@ -579,12 +949,18 @@ fn spawn_asr_worker(
         .name("flowlocal-asr".into())
         .spawn(move || {
             let mut engine: Option<PeelEngine> = None;
+            let mut denoiser: Option<VoiceDenoiser> = None;
             let mut cleanup: Option<CleanupEngine> = None;
+            let mut active_stream_seq: u64 = 0;
+            let mut stream_resampler: Option<StreamingResampler> = None;
+            let mut raw_accum_16k: Vec<f32> = Vec::new();
             let mut configured_cleanup = CleanupModel::Off;
             let mut configured_threads: i32 = AppSettings::default().threads;
             let mut idle_unload_secs: u64 = AppSettings::default().cleanup_idle_unload_secs;
             let mut last_cleanup_use = Instant::now();
             let asr_root = models_dir();
+            let denoiser_root = denoiser_models_dir();
+
             let cl_models_root = cleanup_models_dir();
             let cl_runtime_root = llama_runtime_dir();
 
@@ -650,28 +1026,71 @@ fn spawn_asr_worker(
                     WorkerCmd::LoadEngines {
                         variant,
                         cleanup_model,
+                        voice_isolation,
                         threads,
                         idle_unload_secs: new_idle_secs,
+                        force_reload_denoiser,
                     } => {
                         configured_cleanup = cleanup_model;
                         configured_threads = threads;
                         idle_unload_secs = new_idle_secs;
 
+                        let voice_profile = voice_isolation.profile_path();
+                        let private = voice_isolation == VoiceIsolationMode::PrivateWhisper;
+                        if private && !denoiser::has_voice_profile(&voice_profile) {
+                            denoiser = None;
+                            let _ = tx.send(AppEvent::ModelError("Enroll a whisper under Microphone".into()));
+                            wake_ui(wake_hwnd);
+                            continue;
+                        }
                         let asr_ready = engine
                             .as_ref()
                             .is_some_and(|e| e.variant() == variant && e.threads() == threads);
                         if !asr_ready {
                             let tx_status = tx.clone();
-                            match PeelEngine::load_or_download(&asr_root, variant, threads, |msg| {
+                            let loaded = PeelEngine::load_or_download(&asr_root, variant, threads, |msg| {
                                 let _ = tx_status.send(AppEvent::ModelStatus(msg.to_string()));
                                 wake_ui(wake_hwnd);
-                            }) {
+                            });
+                            match loaded {
                                 Ok(loaded) => engine = Some(loaded),
                                 Err(err) => {
                                     engine = None;
                                     let _ = tx.send(AppEvent::ModelError(err));
                                     wake_ui(wake_hwnd);
                                     continue;
+                                }
+                            }
+                        }
+
+                        if voice_isolation == VoiceIsolationMode::Off {
+                            denoiser = None;
+                        } else {
+                            let denoiser_ready = !force_reload_denoiser
+                                && denoiser
+                                    .as_ref()
+                                    .is_some_and(|d| d.matches_config(voice_isolation, threads, &voice_profile));
+                            if !denoiser_ready {
+                                denoiser = None;
+                                let tx_status = tx.clone();
+                                match VoiceDenoiser::load_or_download(
+                                    &denoiser_root,
+                                    &voice_profile,
+                                    voice_isolation,
+                                    threads,
+                                    |msg| {
+                                        let _ = tx_status.send(AppEvent::ModelStatus(msg.to_string()));
+                                        wake_ui(wake_hwnd);
+                                    },
+                                ) {
+                                    Ok(loaded) => denoiser = loaded,
+                                    Err(err) => {
+                                        let _ = tx.send(AppEvent::ModelError(format!(
+                                            "Isolation unavailable: {err}"
+                                        )));
+                                        wake_ui(wake_hwnd);
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -734,6 +1153,7 @@ fn spawn_asr_worker(
                             variant,
                             cleanup_model,
                             cleanup.is_some(),
+                            denoiser.as_ref().map_or(VoiceIsolationMode::Off, VoiceDenoiser::mode),
                         ));
                         wake_ui(wake_hwnd);
                     }
@@ -747,17 +1167,75 @@ fn spawn_asr_worker(
                             );
                         }
                     }
-                    WorkerCmd::PreviewTranscribe {
-                        seq,
-                        samples,
-                        hotwords,
-                    } => {
-                        // Drop immediately if recording already stopped or restarted
+                    WorkerCmd::BeginStream { seq, source_rate } => {
                         if recording_seq.load(Ordering::Relaxed) != seq {
                             continue;
                         }
+                        active_stream_seq = seq;
+                        stream_resampler = Some(StreamingResampler::new(source_rate, TARGET_SAMPLE_RATE));
+                        raw_accum_16k.clear();
+                        if let Some(d) = denoiser.as_mut() {
+                            d.begin_stream();
+                        }
+                    }
+                    WorkerCmd::StreamAudioChunk {
+                        seq,
+                        raw_samples,
+                        source_rate,
+                    } => {
+                        if recording_seq.load(Ordering::Relaxed) != seq || raw_samples.is_empty() {
+                            continue;
+                        }
+                        if active_stream_seq != seq {
+                            active_stream_seq = seq;
+                            stream_resampler =
+                                Some(StreamingResampler::new(source_rate, TARGET_SAMPLE_RATE));
+                            raw_accum_16k.clear();
+                            if let Some(d) = denoiser.as_mut() {
+                                d.begin_stream();
+                            }
+                        }
+                        let resampler = stream_resampler.get_or_insert_with(|| {
+                            StreamingResampler::new(source_rate, TARGET_SAMPLE_RATE)
+                        });
+                        if resampler.from_rate() != source_rate {
+                            *resampler = StreamingResampler::new(source_rate, TARGET_SAMPLE_RATE);
+                        }
+                        let chunk_16k = resampler.process(&raw_samples);
+                        if let Some(d) = denoiser.as_mut() {
+                            d.push_stream(&chunk_16k);
+                        } else {
+                            raw_accum_16k.extend_from_slice(&chunk_16k);
+                        }
+                    }
+                    WorkerCmd::PreviewTranscribe {
+                        seq,
+                        hotwords,
+                        soft_voice_boost,
+                    } => {
+                        // Drop immediately if recording already stopped or restarted
+                        if !is_recording.load(Ordering::Relaxed) || recording_seq.load(Ordering::Relaxed) != seq || active_stream_seq != seq {
+                            continue;
+                        }
                         if let Some(eng) = engine.as_ref() {
-                            let text = eng.transcribe(&samples, &hotwords);
+                            let text = if let Some(d) = denoiser.as_ref() {
+                                let snap = d.stream_tail_snapshot(6);
+                                if snap.len() >= model::SAMPLE_RATE as usize {
+                                    let (norm, has_sp, _) =
+                                        whisper_dsp::post_isolation_normalize(&snap, soft_voice_boost);
+                                    if has_sp {
+                                        eng.transcribe_with_min_rms(&norm, &hotwords, 0.0005)
+                                    } else {
+                                        String::new()
+                                    }
+                                } else {
+                                    String::new()
+                                }
+                            } else {
+                                let max_len = model::SAMPLE_RATE as usize * 6;
+                                let start = raw_accum_16k.len().saturating_sub(max_len);
+                                eng.transcribe(&raw_accum_16k[start..], &hotwords)
+                            };
                             if recording_seq.load(Ordering::Relaxed) == seq {
                                 let _ = tx.send(AppEvent::PreviewCaption { seq, text });
                                 wake_ui(wake_hwnd);
@@ -765,11 +1243,16 @@ fn spawn_asr_worker(
                         }
                     }
                     WorkerCmd::Transcribe {
-                        samples,
+                        seq,
+                        required_mode,
+                        released_at,
+                        tail_raw,
+                        source_rate,
                         audio_ms,
                         hotwords,
                         ctx,
                         target,
+                        soft_voice_boost,
                         macros_enabled,
                         voice_macros,
                         spoken_scratch_that,
@@ -778,7 +1261,9 @@ fn spawn_asr_worker(
                         scratchpad_md_path,
                     } => {
                         let target_app = ctx.process_name.clone();
-                        let Some(eng) = engine.as_ref() else {
+                        let profile_missing = required_mode.personalized() &&
+                            !denoiser.as_ref().is_some_and(|d| d.mode() == required_mode && d.is_enrolled());
+                        let Some(eng) = engine.as_ref().filter(|_| !profile_missing) else {
                             let _ = tx.send(AppEvent::TranscriptionComplete {
                                 transcript: String::new(),
                                 raw_transcript: String::new(),
@@ -788,16 +1273,65 @@ fn spawn_asr_worker(
                                 inserted: false,
                                 caught_note: false,
                                 incognito: ctx.is_incognito,
+                                isolation_badge: None,
                                 method: "none",
-                                error: Some("Model not loaded".into()),
+                                error: Some(if profile_missing { "Voice profile unavailable. Nothing pasted." } else { "Model not loaded" }.into()),
                                 target,
                                 used_opts: ctx.effective_cleanup,
                             });
                             wake_ui(wake_hwnd);
                             continue;
                         };
-                        let started = Instant::now();
-                        let mut raw_transcript = eng.transcribe(&samples, &hotwords);
+                        let started = released_at;
+                        if active_stream_seq != seq {
+                            active_stream_seq = seq;
+                            stream_resampler =
+                                Some(StreamingResampler::new(source_rate, TARGET_SAMPLE_RATE));
+                            raw_accum_16k.clear();
+                            if let Some(d) = denoiser.as_mut() {
+                                d.begin_stream();
+                            }
+                        }
+                        let tail_16k = if !tail_raw.is_empty() {
+                            let resampler = stream_resampler.get_or_insert_with(|| {
+                                StreamingResampler::new(source_rate, TARGET_SAMPLE_RATE)
+                            });
+                            resampler.process(&tail_raw)
+                        } else {
+                            Vec::new()
+                        };
+
+                        let mut rejection = None;
+                        let (isolation_badge, mut raw_transcript) =
+                            if let Some(d) = denoiser.as_mut() {
+                                let badge = match d.mode() {
+                                    VoiceIsolationMode::DpdfNet2 => Some("Clean"),
+                                    VoiceIsolationMode::VoxLock => Some("Office"),
+                                    VoiceIsolationMode::PrivateWhisper => Some("Whisper"),
+                                    VoiceIsolationMode::Off => None,
+                                };
+                                let (iso, has_speech) = d.finish_stream(&tail_16k, soft_voice_boost);
+                                if !has_speech {
+                                    if d.is_enrolled() {
+                                        rejection = Some(if d.mode() == VoiceIsolationMode::PrivateWhisper {
+                                            d.whisper_rejection.unwrap_or("No clear whisper detected.")
+                                        } else if d.last_score.is_some() {
+                                            "Voice mismatch. Nothing pasted."
+                                        } else {
+                                            "Too little clear speech. Try again."
+                                        }.to_string());
+                                    }
+                                    (badge, String::new())
+                                } else {
+                                    (badge, eng.transcribe_with_min_rms(&iso, &hotwords, 0.0005))
+                                }
+                            } else {
+                                raw_accum_16k.extend_from_slice(&tail_16k);
+                                let full = std::mem::take(&mut raw_accum_16k);
+                                (None, eng.transcribe(&full, &hotwords))
+                            };
+                        stream_resampler = None;
+                        raw_accum_16k.clear();
                         if spoken_scratch_that && !raw_transcript.is_empty() {
                             raw_transcript = apply_scratch_that(&raw_transcript);
                         }
@@ -888,15 +1422,13 @@ fn spawn_asr_worker(
                             final_transcript = format_for_target_field(&final_transcript, &ctx);
                         }
 
-                        let infer_ms = started.elapsed().as_millis() as u64;
-
                         // Decide between Zero-Focus Scratchpad Catch vs Direct Paste
                         let mut caught_note = false;
                         let outcome = if final_transcript.is_empty() {
                             insert::InsertionOutcome {
                                 inserted: false,
                                 method: "none",
-                                error: cleanup_error
+                                error: rejection.or(cleanup_error)
                                     .or_else(|| Some("No speech detected".into())),
                             }
                         } else if scratchpad_catch && !ctx.has_editable_focus {
@@ -935,6 +1467,7 @@ fn spawn_asr_worker(
                             }
                         };
 
+                        let infer_ms = started.elapsed().as_millis() as u64;
                         let _ = tx.send(AppEvent::TranscriptionComplete {
                             transcript: final_transcript,
                             raw_transcript,
@@ -944,6 +1477,7 @@ fn spawn_asr_worker(
                             inserted: outcome.inserted,
                             caught_note,
                             incognito: ctx.is_incognito,
+                            isolation_badge,
                             method: outcome.method,
                             error: outcome.error,
                             target,
@@ -1082,6 +1616,9 @@ fn append_markdown_note(path_str: &str, text: &str) -> std::io::Result<()> {
 
 impl AppController {
     fn format_ready_status(&self, variant: ModelVariant, cleanup_model: CleanupModel) -> String {
+        if self.settings.voice_isolation == VoiceIsolationMode::PrivateWhisper {
+            return format!("Private Whisper | PALF English | {}", self.settings.shortcut_label());
+        }
         if cleanup_model == CleanupModel::Off {
             format!(
                 "FlowLocal — {} · Raw ({})",
@@ -1128,7 +1665,11 @@ impl AppController {
                 self.render_overlay();
                 self.refresh_settings_window();
             }
-            AppEvent::ModelReady(variant, cleanup_model, warm) => {
+            AppEvent::ModelReady(variant, cleanup_model, warm, loaded_mode) => {
+                if loaded_mode != self.settings.voice_isolation {
+                    return;
+                }
+                self.profile_ready = loaded_mode.personalized();
                 self.model_ready = true;
                 self.cleanup_warm = warm;
                 self.status_line = self.format_ready_status(variant, cleanup_model);
@@ -1165,6 +1706,43 @@ impl AppController {
                     self.render_overlay();
                 }
             }
+            AppEvent::VoiceEnrolled(enrollment_mode, res) => {
+                self.enrolling_voice = false;
+                self.ducker.restore();
+                match res {
+                    Ok(_) if (self.settings.voice_isolation == VoiceIsolationMode::PrivateWhisper)
+                            != (enrollment_mode == VoiceIsolationMode::PrivateWhisper) => {
+                        // A mode change while recording should not be undone on completion.
+                        self.state_machine.set_state(DictationState::Idle);
+                    }
+                    Ok(secs) => {
+                        // Keep the two enrollment files independent.
+                        let mut updated = self.settings.clone();
+                        updated.voice_isolation = enrollment_mode;
+                        self.settings = updated.normalized();
+                        let _ = save_settings(&settings_path(), &self.settings);
+                        self.model_ready = false;
+                        let _ = self.worker_tx.send(WorkerCmd::LoadEngines {
+                            variant: self.settings.model_variant,
+                            cleanup_model: self.settings.cleanup_model,
+                            voice_isolation: self.settings.voice_isolation,
+                            threads: self.settings.threads,
+                            idle_unload_secs: self.settings.cleanup_idle_unload_secs,
+                            force_reload_denoiser: true,
+                        });
+                        self.state_machine.set_state(DictationState::Done(format!(
+                            "Voice saved ({secs:.1}s)"
+                        )));
+                        self.reset_to_idle_at = Some(Instant::now() + Duration::from_secs(3));
+                    }
+                    Err(err) => {
+                        self.state_machine.set_state(DictationState::Error(err));
+                        self.reset_to_idle_at = Some(Instant::now() + Duration::from_secs(3));
+                    }
+                }
+                self.render_overlay();
+                self.refresh_settings_window();
+            }
             AppEvent::TranscriptionComplete {
                 transcript,
                 raw_transcript,
@@ -1174,6 +1752,7 @@ impl AppController {
                 inserted,
                 caught_note,
                 incognito,
+                isolation_badge,
                 method,
                 error,
                 target,
@@ -1235,6 +1814,8 @@ impl AppController {
 
                     let msg = if incognito {
                         format!("Priv · {infer_ms} ms")
+                    } else if let Some(badge) = isolation_badge {
+                        format!("{badge} · {infer_ms} ms")
                     } else {
                         format!("{infer_ms} ms")
                     };
@@ -1371,9 +1952,98 @@ impl AppController {
                     }
                     self.refresh_settings_window();
                 }
+                SettingsUiEvent::EnrollVoice => self.start_voice_enrollment(),
+                SettingsUiEvent::ClearVoiceProfile => self.clear_voice_profile(),
                 SettingsUiEvent::CheckForUpdates => self.start_update_check(),
             },
         }
+    }
+
+    fn start_voice_enrollment(&mut self) {
+        if self.enrolling_voice || self.recorder.is_some() {
+            return;
+        }
+        let private = self.settings.voice_isolation == VoiceIsolationMode::PrivateWhisper;
+        let enrollment_mode = if private { VoiceIsolationMode::PrivateWhisper } else { VoiceIsolationMode::VoxLock };
+        self.enrolling_voice = true;
+        self.reset_to_idle_at = None;
+        if self.settings.audio_ducking_enabled {
+            self.ducker.duck(self.settings.audio_duck_percent);
+        }
+        self.state_machine
+            .set_state(DictationState::Initializing(if private { "Whisper for 6s without voicing" } else { "Speak softly for 6s in a quiet room" }.into()));
+        self.render_overlay();
+
+        let mic = self.settings.microphone.clone();
+        let prefer_raw = self.settings.whisper_raw_mic;
+        let out_path = enrollment_mode.profile_path();
+        let tx = self.event_tx.clone();
+        let wake_hwnd = self.host_hwnd.0 as isize;
+        let task = thread::Builder::new()
+            .name("flowlocal-voice-enroll".into())
+            .spawn(move || {
+                let res = (|| -> Result<f32, String> {
+                    let rec = AudioRecorder::start_with_options(mic.as_deref(), prefer_raw, false)?;
+                    let warm_deadline = Instant::now() + Duration::from_millis(700);
+                    while !rec.is_warm() && Instant::now() < warm_deadline {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    let mut cursor = 0usize;
+                    let _ = rec.drain_new_raw(&mut cursor);
+                    thread::sleep(Duration::from_millis(6000));
+                    let (raw_tail, source_rate, _) = rec.stop_streaming(cursor);
+                    let samples = audio::resample_anti_aliased(
+                        &raw_tail,
+                        source_rate,
+                        audio::TARGET_SAMPLE_RATE,
+                    );
+                    let duration_ms =
+                        (samples.len() as u64 * 1000) / audio::TARGET_SAMPLE_RATE as u64;
+                    let clean_samples = if private {
+                        whisper_dsp::prepare_whisper_profile(&samples)?;
+                        samples
+                    } else {
+                        if !speaker::usable_enrollment(&samples) {
+                            return Err("Try again in a quiet room. Speak softly for six seconds.".into());
+                        }
+                        crate::denoiser::prepare_enrollment_samples(&samples)
+                    };
+                    let temp = out_path.with_extension("new.wav");
+                    let result = audio::write_wav_mono_16k(&temp, &clean_samples)
+                        .and_then(|_| std::fs::rename(&temp, &out_path).map_err(|e| e.to_string()));
+                    if result.is_err() { let _ = std::fs::remove_file(&temp); }
+                    result?;
+                    Ok(duration_ms as f32 / 1000.0)
+                })();
+                let _ = tx.send(AppEvent::VoiceEnrolled(enrollment_mode, res));
+                wake_ui(wake_hwnd);
+            });
+        if let Err(err) = task {
+            self.handle_event(AppEvent::VoiceEnrolled(enrollment_mode, Err(err.to_string())));
+        }
+    }
+
+    fn clear_voice_profile(&mut self) {
+        if self.recorder.is_some() || self.enrolling_voice { return; }
+        let path = self.settings.voice_isolation.profile_path();
+        if let Err(e) = std::fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound {
+            self.state_machine.set_state(DictationState::Error("Could not remove profile".into()));
+            self.render_overlay();
+            return;
+        }
+        if self.settings.voice_isolation.personalized() {
+            self.model_ready = false;
+            let _ = self.worker_tx.send(WorkerCmd::LoadEngines {
+                variant: self.settings.model_variant,
+                cleanup_model: self.settings.cleanup_model,
+                voice_isolation: self.settings.voice_isolation,
+                threads: self.settings.threads,
+                idle_unload_secs: self.settings.cleanup_idle_unload_secs,
+                force_reload_denoiser: true,
+            });
+        }
+        self.refresh_settings_window();
     }
 
     fn start_update_check(&mut self) {
@@ -1480,7 +2150,7 @@ impl AppController {
     }
 
     fn handle_hotkey(&mut self, hk: HotkeyEvent) {
-        if !self.model_ready {
+        if !self.model_ready || self.enrolling_voice {
             return;
         }
         let now = Instant::now();
@@ -1515,58 +2185,64 @@ impl AppController {
     }
 
     fn start_recording_now(&mut self) {
-        let now = Instant::now();
         self.reset_to_idle_at = None;
         self.last_insertion = None;
         self.caught_note_pill = false;
         self.live_caption.clear();
         self.preview_in_flight = false;
-        self.last_preview_at = Some(now);
-        self.recording_seq.fetch_add(1, Ordering::Relaxed);
+        self.last_preview_at = None;
+        self.stream_raw_cursor = 0;
+        let seq = self.recording_seq.fetch_add(1, Ordering::Relaxed) + 1;
         self.is_recording.store(true, Ordering::Relaxed);
 
-        // Pre-warm sleeping cleanup engine in background while the user speaks (~0.6s)
+        // Pin the destination at key-down, then buffer audio before UI Automation,
+        // workspace scans, clipboard access or learned-word queries can block.
+        let target = ActiveTarget::capture();
+        let rec = match AudioRecorder::start_with_options(
+            self.settings.microphone.as_deref(),
+            self.settings.whisper_raw_mic,
+            self.settings.soft_voice_boost,
+        ) {
+            Ok(rec) => rec,
+            Err(err) => {
+                self.is_recording.store(false, Ordering::Relaxed);
+                self.recording_started_at = None;
+                self.state_machine.set_state(DictationState::Error(err));
+                self.reset_to_idle_at = Some(Instant::now() + Duration::from_millis(2500));
+                self.render_overlay();
+                return;
+            }
+        };
+        let started = Instant::now();
+        self.recording_started_at = Some(started);
+        self.last_preview_at = Some(started);
+        let _ = self.worker_tx.send(WorkerCmd::BeginStream {
+            seq,
+            source_rate: rec.source_rate(),
+        });
+        self.recorder = Some(rec);
         if self.settings.cleanup_model != CleanupModel::Off && !self.cleanup_warm {
             let _ = self.worker_tx.send(WorkerCmd::WarmupCleanup);
         }
-
-        let target = ActiveTarget::capture();
-        let ctx = ContextSnapshot::capture(target.as_ref(), &self.settings);
-        let merged_hotwords = self.build_merged_hotwords(&ctx);
-        self.active_target = target;
-        self.active_context = Some(ctx);
-        self.active_hotwords = merged_hotwords;
-
         if self.settings.audio_ducking_enabled {
             self.ducker.duck(self.settings.audio_duck_percent);
         }
-
-        match AudioRecorder::start(self.settings.microphone.as_deref()) {
-            Ok(rec) => {
-                self.recorder = Some(rec);
-                self.recording_started_at = Some(now);
-            }
-            Err(err) => {
-                self.is_recording.store(false, Ordering::Relaxed);
-                self.ducker.restore();
-                self.state_machine.set_state(DictationState::Error(err));
-                self.reset_to_idle_at = Some(now + Duration::from_millis(2500));
-            }
-        }
+        let ctx = ContextSnapshot::capture(target.as_ref(), &self.settings);
+        self.active_hotwords = self.build_merged_hotwords(&ctx);
+        self.active_target = target;
+        self.active_context = Some(ctx);
         self.render_overlay();
     }
 
     fn stop_and_transcribe(&mut self) {
+        let released_at = Instant::now();
         self.is_recording.store(false, Ordering::Relaxed);
         self.ducker.restore();
         self.recording_started_at = None;
-        self.recording_seq.fetch_add(1, Ordering::Relaxed);
-        self.is_recording.store(true, Ordering::Relaxed);
-
-        // Pre-warm sleeping cleanup engine in background while the user speaks (~0.6s)
-        if self.settings.cleanup_model != CleanupModel::Off && !self.cleanup_warm {
-            let _ = self.worker_tx.send(WorkerCmd::WarmupCleanup);
-        }
+        // Keep the same `seq` so any queued live `StreamAudioChunk`s drain in FIFO order right before `Transcribe`.
+        let seq = self.recording_seq.load(Ordering::Relaxed);
+        let cursor = self.stream_raw_cursor;
+        self.stream_raw_cursor = 0;
         self.live_caption.clear();
         self.preview_in_flight = false;
 
@@ -1578,17 +2254,22 @@ impl AppController {
         let hotwords = std::mem::take(&mut self.active_hotwords);
 
         if let Some(rec) = self.recorder.take() {
-            let (samples, audio_ms) = rec.stop();
+            let (tail_raw, source_rate, audio_ms) = rec.stop_streaming(cursor);
             let _ = self.worker_tx.send(WorkerCmd::Transcribe {
-                samples,
+                seq,
+                required_mode: self.settings.voice_isolation,
+                released_at,
+                tail_raw,
+                source_rate,
                 audio_ms,
                 hotwords,
                 ctx,
                 target,
-                macros_enabled: self.settings.macros_enabled,
+                soft_voice_boost: self.settings.soft_voice_boost,
+                macros_enabled: self.settings.macros_enabled && self.settings.voice_isolation != VoiceIsolationMode::PrivateWhisper,
                 voice_macros: self.settings.voice_macros.clone(),
                 spoken_scratch_that: self.settings.spoken_scratch_that_enabled,
-                spoken_send_it: self.settings.spoken_send_it_enabled,
+                spoken_send_it: self.settings.spoken_send_it_enabled && self.settings.voice_isolation != VoiceIsolationMode::PrivateWhisper,
                 scratchpad_catch: self.settings.scratchpad_catch_enabled,
                 scratchpad_md_path: self.settings.scratchpad_markdown_path.clone(),
             });
@@ -1603,12 +2284,7 @@ impl AppController {
         self.ducker.restore();
         self.recording_started_at = None;
         self.recording_seq.fetch_add(1, Ordering::Relaxed);
-        self.is_recording.store(true, Ordering::Relaxed);
-
-        // Pre-warm sleeping cleanup engine in background while the user speaks (~0.6s)
-        if self.settings.cleanup_model != CleanupModel::Off && !self.cleanup_warm {
-            let _ = self.worker_tx.send(WorkerCmd::WarmupCleanup);
-        }
+        self.stream_raw_cursor = 0;
         self.live_caption.clear();
         self.preview_in_flight = false;
         self.active_target = None;
@@ -1664,6 +2340,30 @@ impl AppController {
                 updated.auto_context_enabled = !updated.auto_context_enabled;
                 self.apply_settings(updated);
             }
+            CMD_ISOLATION_DPDFNET => {
+                let mut updated = self.settings.clone();
+                updated.voice_isolation = VoiceIsolationMode::DpdfNet2;
+                self.apply_settings(updated);
+            }
+            CMD_ISOLATION_VOXLOCK => {
+                let mut updated = self.settings.clone();
+                updated.voice_isolation = VoiceIsolationMode::VoxLock;
+                self.apply_settings(updated);
+            }
+            crate::ui::tray::CMD_PRIVATE_WHISPER => {
+                let mut updated = self.settings.clone();
+                updated.voice_isolation = VoiceIsolationMode::PrivateWhisper;
+                self.apply_settings(updated);
+                if !denoiser::has_voice_profile(&self.settings.voice_isolation.profile_path()) {
+                    self.open_settings_window();
+                    if let Some(win) = self.settings_window.as_mut() { win.navigate_to_microphone(); }
+                }
+            }
+            CMD_ISOLATION_OFF => {
+                let mut updated = self.settings.clone();
+                updated.voice_isolation = VoiceIsolationMode::Off;
+                self.apply_settings(updated);
+            }
             CMD_MODEL_71MB => {
                 let mut updated = self.settings.clone();
                 updated.model_variant = ModelVariant::Int8_71Mb;
@@ -1672,6 +2372,11 @@ impl AppController {
             CMD_MODEL_46MB => {
                 let mut updated = self.settings.clone();
                 updated.model_variant = ModelVariant::Int4_46Mb;
+                self.apply_settings(updated);
+            }
+            CMD_MODEL_PARAKEET_V3 => {
+                let mut updated = self.settings.clone();
+                updated.model_variant = ModelVariant::ParakeetTdtV3;
                 self.apply_settings(updated);
             }
             CMD_MODEL_WHISPER_MULTI => {
@@ -1704,6 +2409,7 @@ impl AppController {
     fn apply_settings(&mut self, updated: AppSettings) {
         let engines_changed = updated.model_variant != self.settings.model_variant
             || updated.cleanup_model != self.settings.cleanup_model
+            || updated.voice_isolation != self.settings.voice_isolation
             || updated.threads != self.settings.threads
             || updated.cleanup_idle_unload_secs != self.settings.cleanup_idle_unload_secs;
         let retention_changed = updated.retention_days != self.settings.retention_days;
@@ -1719,12 +2425,15 @@ impl AppController {
         }
 
         if engines_changed {
+            if self.recorder.is_some() { self.cancel_recording(); }
             self.model_ready = false;
             let _ = self.worker_tx.send(WorkerCmd::LoadEngines {
                 variant: self.settings.model_variant,
                 cleanup_model: self.settings.cleanup_model,
+                voice_isolation: self.settings.voice_isolation,
                 threads: self.settings.threads,
                 idle_unload_secs: self.settings.cleanup_idle_unload_secs,
+                force_reload_denoiser: false,
             });
         } else if self.model_ready {
             self.status_line =
@@ -1833,10 +2542,33 @@ impl AppController {
             }
         }
 
-        // Trigger periodic live caption previews while speaking (Peel is ~150 ms on CPU)
+        // Stream newly recorded raw audio chunks (~99 ms cadence) into the worker so
+        // Feed incremental chunks to the worker while recording.
         if matches!(self.state_machine.state(), DictationState::Recording(_))
+            && self.tick.is_multiple_of(3)
+            && let Some(rec) = self.recorder.as_ref()
+        {
+            let raw_samples = rec.drain_new_raw(&mut self.stream_raw_cursor);
+            if !raw_samples.is_empty() {
+                let seq = self.recording_seq.load(Ordering::Relaxed);
+                let _ = self.worker_tx.send(WorkerCmd::StreamAudioChunk {
+                    seq,
+                    raw_samples,
+                    source_rate: rec.source_rate(),
+                });
+            }
+        }
+
+        // Trigger periodic live caption previews while speaking (Peel is ~150 ms on CPU)
+        let preview_min_rms = if self.settings.soft_voice_boost {
+            0.0005
+        } else {
+            0.002
+        };
+        if matches!(self.state_machine.state(), DictationState::Recording(_))
+            && !self.settings.voice_isolation.personalized()
             && self.settings.live_captions_enabled
-            && !self.settings.model_variant.is_multilingual()
+            && self.settings.model_variant.supports_live_captions()
             && !self.preview_in_flight
             && let Some(started) = self.recording_started_at
             && started.elapsed() >= Duration::from_millis(1200)
@@ -1844,19 +2576,16 @@ impl AppController {
                 .last_preview_at
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(1350))
             && let Some(rec) = self.recorder.as_ref()
-            && rec.peak_rms() >= 0.002
+            && rec.peak_rms() >= preview_min_rms
         {
-            let snap_samples = rec.snapshot_16k(8);
-            if snap_samples.len() >= model::SAMPLE_RATE as usize {
-                self.preview_in_flight = true;
-                self.last_preview_at = Some(Instant::now());
-                let seq = self.recording_seq.load(Ordering::Relaxed);
-                let _ = self.worker_tx.send(WorkerCmd::PreviewTranscribe {
-                    seq,
-                    samples: snap_samples,
-                    hotwords: self.active_hotwords.clone(),
-                });
-            }
+            self.preview_in_flight = true;
+            self.last_preview_at = Some(Instant::now());
+            let seq = self.recording_seq.load(Ordering::Relaxed);
+            let _ = self.worker_tx.send(WorkerCmd::PreviewTranscribe {
+                seq,
+                hotwords: self.active_hotwords.clone(),
+                soft_voice_boost: self.settings.soft_voice_boost,
+            });
         }
 
         if matches!(
@@ -1874,18 +2603,31 @@ impl AppController {
             .map(|t| t.elapsed().as_millis() as u64)
             .unwrap_or(0);
         let elapsed_secs = elapsed_ms / 1000;
+        let silent_floor = if self.settings.voice_isolation == VoiceIsolationMode::PrivateWhisper {
+            0.00015
+        } else if self.settings.soft_voice_boost {
+            0.0004
+        } else {
+            0.0018
+        };
+        let mic_warming = matches!(self.state_machine.state(), DictationState::Recording(_))
+            && elapsed_ms < 900
+            && self.recorder.as_ref().is_some_and(|r| !r.is_warm());
         let mic_silent = matches!(self.state_machine.state(), DictationState::Recording(_))
             && elapsed_ms >= 1500
             && self
                 .recorder
                 .as_ref()
-                .is_some_and(|r| r.peak_rms() < 0.0018);
+                .is_some_and(|r| r.peak_rms() < silent_floor);
         let mic_clipping = matches!(self.state_machine.state(), DictationState::Recording(_))
             && self.recorder.as_ref().is_some_and(|r| r.is_clipping());
         let incognito = self
             .active_context
             .as_ref()
             .is_some_and(|c| c.is_incognito);
+        let voice_locked = matches!(self.state_machine.state(), DictationState::Recording(_))
+            && self.settings.voice_isolation.personalized()
+            && self.model_ready && self.profile_ready;
 
         let reroll_tone_label = match self.last_insertion.as_ref().map(|l| l.used_opts.styling) {
             Some(CleanupStyling::Casual) => "Formal",
@@ -1898,9 +2640,12 @@ impl AppController {
             elapsed_secs,
             tick: self.tick,
             live_caption: self.live_caption.clone(),
+            mic_warming,
             mic_silent,
             mic_clipping,
             incognito,
+            voice_locked,
+            private_whisper: self.settings.voice_isolation == VoiceIsolationMode::PrivateWhisper,
             can_reroll: self.last_insertion.is_some()
                 && matches!(self.state_machine.state(), DictationState::Done(_)),
             reroll_tone_label,
